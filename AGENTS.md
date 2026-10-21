@@ -57,7 +57,7 @@ pytest
 
 **ExternalFetcher**
 - Fetches dependencies from Git and SVN with retry logic
-- **Key optimization**: Groups SVN externals by base URL to fetch parent repo once
+- **Key optimization**: `group_externals()` batches unpinned SVN trunk externals by base URL to fetch the parent repo once; `fetch_batch()` fetches each batch
 - Uses shallow clones for Git when possible
 - Implements exponential backoff retry for network failures
 - Removes `.git` and `.svn` directories after checkout to save space
@@ -66,7 +66,8 @@ pytest
 - Gitignore-style pattern matcher for filtering files during build
 - Supports glob patterns: `*`, `**`, `?`, `[...]`, negation (`!`), directory-only (`/`)
 - Always ignores hidden files (starting with `.`)
-- Can load patterns from `.gitignore` or `.pkgmeta` ignore list
+- `build_ignore_matcher()` combines `.gitignore` patterns with the `.pkgmeta` ignore list
+- Files inside an ignored directory are ignored (as in git); the build walk prunes ignored directories
 
 **AddonBuilder**
 - Main build orchestrator using temporary staging directory
@@ -98,7 +99,7 @@ pytest
 When `.pkgmeta` has `move-folders`, the source files go into a package subdirectory first, then move-folders paths are relative to the staging root. This allows creating multi-addon packages from a single repository.
 
 ### SVN optimization for WowAce/CurseForge
-Many WoW addon libraries are hosted on repos.wowace.com or repos.curseforge.com. When multiple externals come from the same base SVN URL (e.g., `https://repos.wowace.com/wow/libstub/trunk/`), the fetcher checks out the parent once and copies subdirectories to save bandwidth.
+Many WoW addon libraries are hosted on repos.wowace.com or repos.curseforge.com. When multiple externals come from the same base SVN URL (e.g., `https://repos.wowace.com/wow/libstub/trunk/`), the fetcher checks out the parent once and copies subdirectories to save bandwidth. Externals with a tag, branch, or commit are never grouped, since the shared checkout is always trunk HEAD.
 
 ### Git version detection
 `get_project_version()` uses `git describe --tags --always --abbrev=7` to generate version strings, which gets replaced in TOC files during build.

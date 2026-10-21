@@ -103,8 +103,6 @@ def _detect_vcs_type(url: str) -> VcsType:
     # Check for SVN markers: /trunk, /tags/, /branches/ (with or without trailing slash)
     if re.search(r"/(trunk|tags|branches)(/|$)", url):
         return VcsType.SVN
-    if "repos.wowace.com" in url or "repos.curseforge.com" in url:
-        return VcsType.GIT
     return VcsType.GIT
 
 
@@ -260,12 +258,6 @@ class ExternalsCache:
 
         return cache_path
 
-    def invalidate(self, external: External) -> None:
-        """Remove external from cache."""
-        cache_path = self.get_cache_path(external)
-        if cache_path.exists():
-            shutil.rmtree(cache_path)
-
     def clear_all(self) -> None:
         """Clear entire cache."""
         if self.cache_dir.exists():
@@ -388,35 +380,42 @@ class ExternalFetcher:
         """
         return bool(re.search(r"/(?:trunk|tags/[^/]+|branches/[^/]+)(?:/|$)", url))
 
-    def fetch_all(
-        self, externals: list[External], staging_dir: Path, force_refresh: bool = False
-    ) -> None:
-        """Fetch all externals, optimizing for shared parent repos."""
-        # Group SVN externals by base repo for optimization
+    def group_externals(self, externals: list[External]) -> list[list[External]]:
+        """
+        Split externals into fetch batches.
+
+        Unpinned SVN trunk externals sharing a base URL form one batch, fetched with
+        a single checkout of the base. Everything else is a batch of one.
+        """
         svn_groups: dict[str, list[External]] = {}
-        other_externals: list[External] = []
+        singles: list[External] = []
 
         for ext in externals:
-            if ext.vcs_type == VcsType.SVN:
+            base_url = None
+            if ext.vcs_type == VcsType.SVN and not (
+                ext.tag or ext.branch or ext.commit
+            ):
                 base_url = self._get_svn_base_url(ext.url)
-                if base_url:
-                    svn_groups.setdefault(base_url, []).append(ext)
-                else:
-                    other_externals.append(ext)
+            if base_url:
+                svn_groups.setdefault(base_url, []).append(ext)
             else:
-                other_externals.append(ext)
+                singles.append(ext)
 
-        # Fetch grouped SVN repos (fetch parent once, copy subdirs)
-        for base_url, group in svn_groups.items():
-            if len(group) > 1:
-                self._fetch_svn_group(base_url, group, staging_dir, force_refresh)
-            else:
-                other_externals.extend(group)
+        groups = [group for group in svn_groups.values() if len(group) > 1]
+        singles.extend(g[0] for g in svn_groups.values() if len(g) == 1)
+        return groups + [[ext] for ext in singles]
 
-        # Fetch remaining externals individually
-        for ext in other_externals:
-            dest_path = staging_dir / ext.dest_path
-            self.fetch(ext, dest_path, force_refresh)
+    def fetch_batch(
+        self, batch: list[External], staging_dir: Path, force_refresh: bool = False
+    ) -> None:
+        """Fetch a batch produced by group_externals into staging_dir."""
+        if len(batch) == 1:
+            self.fetch(batch[0], staging_dir / batch[0].dest_path, force_refresh)
+            return
+
+        base_url = self._get_svn_base_url(batch[0].url)
+        assert base_url is not None
+        self._fetch_svn_group(base_url, batch, staging_dir, force_refresh)
 
     def _get_svn_base_url(self, url: str) -> str | None:
         """
@@ -495,13 +494,14 @@ class ExternalFetcher:
             for ext in externals:
                 subdir = self._get_svn_subdir(ext.url)
                 src_path = base_path / subdir
+                if not src_path.exists():
+                    raise RuntimeError(f"'{subdir}' not found in {base_url}")
 
-                if src_path.exists():
-                    # Cache this external
-                    self.cache.put(ext, src_path)
-                    # Copy to destination
-                    dest_path = staging_dir / ext.dest_path
-                    self._copy_from_cache(self.cache.get_cache_path(ext), dest_path)
+                # Cache this external
+                self.cache.put(ext, src_path)
+                # Copy to destination
+                dest_path = staging_dir / ext.dest_path
+                self._copy_from_cache(self.cache.get_cache_path(ext), dest_path)
 
     def _get_svn_subdir(self, url: str) -> str:
         """
@@ -594,22 +594,9 @@ class ExternalFetcher:
 
         self._run_with_retry(cmd, f"git clone {external.url}")
 
-        # For specific commit, need to fetch then checkout
+        # Full clone has the whole history, so a (possibly abbreviated) commit
+        # can be checked out directly
         if external.commit:
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(dest_dir),
-                    "fetch",
-                    "--depth",
-                    "1",
-                    "origin",
-                    external.commit,
-                ],
-                check=True,
-                capture_output=True,
-            )
             subprocess.run(
                 ["git", "-C", str(dest_dir), "checkout", "-q", external.commit],
                 check=True,
@@ -711,15 +698,6 @@ class IgnoreMatcher:
                 continue
             self._add_pattern(pattern)
 
-    @classmethod
-    def from_gitignore(cls, gitignore_path: Path) -> "IgnoreMatcher":
-        """Load patterns from .gitignore file."""
-        if gitignore_path.exists():
-            patterns = gitignore_path.read_text(encoding="utf-8").splitlines()
-        else:
-            patterns = []
-        return cls(patterns, gitignore_path.parent)
-
     def _add_pattern(self, pattern: str) -> None:
         """Parse and add a pattern rule."""
         is_negation = pattern.startswith("!")
@@ -794,30 +772,49 @@ class IgnoreMatcher:
             return "(?:^|/)" + regex_pattern + "$"
 
     def is_ignored(self, path: Path, is_dir: bool = False) -> bool:
-        """Check if path should be ignored."""
+        """Check if path, or any directory containing it, should be ignored."""
         try:
             rel_path = path.relative_to(self.base_dir)
         except ValueError:
             return False
 
         # Always ignore hidden files (starting with .)
-        if any(part.startswith(".") for part in rel_path.parts):
+        parts = rel_path.parts
+        if any(part.startswith(".") for part in parts):
             return True
 
-        path_str = str(rel_path).replace("\\", "/")  # Normalize for Windows
-        ignored = False
+        # As in git, everything inside an ignored directory is ignored
+        for i in range(1, len(parts)):
+            if self._matches("/".join(parts[:i]), is_dir=True):
+                return True
+        return self._matches("/".join(parts), is_dir)
 
+    def _matches(self, path_str: str, is_dir: bool) -> bool:
+        """Apply rules in order to a relative, slash-separated path."""
+        ignored = False
         for rule in self.rules:
             if rule.dir_only and not is_dir:
                 continue
             if rule.regex.search(path_str):
                 ignored = not rule.is_negation
-
         return ignored
 
-    def filter_paths(self, paths: list[Path]) -> list[Path]:
-        """Return paths that are NOT ignored."""
-        return [p for p in paths if not self.is_ignored(p, p.is_dir())]
+
+def load_pkgmeta(source_dir: Path) -> PkgMeta:
+    """Parse source_dir/.pkgmeta, or return defaults if there is none."""
+    pkgmeta_path = source_dir / ".pkgmeta"
+    if pkgmeta_path.exists():
+        return parse_pkgmeta(pkgmeta_path)
+    return PkgMeta(package_as=source_dir.name)
+
+
+def build_ignore_matcher(source_dir: Path, pkgmeta: PkgMeta) -> IgnoreMatcher:
+    """Combine .gitignore patterns with the .pkgmeta ignore list."""
+    gitignore_path = source_dir / ".gitignore"
+    patterns = []
+    if gitignore_path.exists():
+        patterns = gitignore_path.read_text(encoding="utf-8").splitlines()
+    return IgnoreMatcher(patterns + pkgmeta.ignore, source_dir)
 
 
 def get_project_version(project_dir: Path) -> str:
@@ -847,13 +844,7 @@ class AddonBuilder:
 
     def build(self) -> list[Path]:
         """Build addon and return list of output directories."""
-        # Parse .pkgmeta
-        pkgmeta_path = self.source_dir / ".pkgmeta"
-        if pkgmeta_path.exists():
-            pkgmeta = parse_pkgmeta(pkgmeta_path)
-        else:
-            pkgmeta = PkgMeta(package_as=self.source_dir.name)
-
+        pkgmeta = load_pkgmeta(self.source_dir)
         package_name = pkgmeta.package_as or self.source_dir.name
         version = get_project_version(self.source_dir)
         status("Building", f"{package_name} {colorize(version, Color.CYAN)}")
@@ -879,90 +870,46 @@ class AddonBuilder:
         """Fetch all external dependencies."""
         status("Fetching", f"{len(pkgmeta.externals)} externals", flush=True)
 
-        # Group externals by SVN base URL for optimization
-        svn_groups: dict[str, list[External]] = {}
-        other_externals: list[External] = []
-
-        for ext in pkgmeta.externals:
-            if ext.vcs_type == VcsType.SVN:
-                base_url = self.fetcher._get_svn_base_url(ext.url)
-                if base_url:
-                    svn_groups.setdefault(base_url, []).append(ext)
-                else:
-                    other_externals.append(ext)
-            else:
-                other_externals.append(ext)
-
-        # Fetch SVN groups (one checkout per base repo)
-        for base_url, group in svn_groups.items():
-            if len(group) > 1:
-                # Check cache status
-                all_cached = all(
-                    self.cache.get(ext) is not None and not self.force_refresh
-                    for ext in group
-                )
-                group_names = ", ".join(Path(e.dest_path).name for e in group[:3])
-                if len(group) > 3:
-                    group_names += f", ... ({len(group)} total)"
-                print(
-                    f"{'':>13}{group_names}",
-                    end=" ", flush=True,
-                )
-
-                try:
-                    self.fetcher._fetch_svn_group(
-                        base_url, group, staging_dir, self.force_refresh
-                    )
-                    print(checkmark())
-                except Exception as e:
-                    print(error("✗"))
-                    raise RuntimeError(f"Failed to fetch SVN group {base_url}: {e}")
-            else:
-                other_externals.extend(group)
-
-        # Fetch remaining externals individually
-        for external in other_externals:
-            lib_name = Path(external.dest_path).name
-            print(f"{'':>13}{lib_name}", end=" ", flush=True)
+        for batch in self.fetcher.group_externals(pkgmeta.externals):
+            names = ", ".join(Path(e.dest_path).name for e in batch[:3])
+            if len(batch) > 3:
+                names += f", ... ({len(batch)} total)"
+            print(f"{'':>13}{names}", end=" ", flush=True)
 
             try:
-                dest_path = staging_dir / external.dest_path
-                self.fetcher.fetch(external, dest_path, self.force_refresh)
+                self.fetcher.fetch_batch(batch, staging_dir, self.force_refresh)
                 print(checkmark())
             except Exception as e:
                 print(error("✗"))
-                raise RuntimeError(f"Failed to fetch {lib_name}: {e}")
+                raise RuntimeError(f"Failed to fetch {names}: {e}")
 
     def _copy_addon_files(self, pkgmeta: PkgMeta, staging_dir: Path) -> None:
         """Copy addon source files, respecting ignore patterns."""
 
-        # Build ignore matcher from .gitignore and .pkgmeta ignore
-        gitignore_path = self.source_dir / ".gitignore"
-        if gitignore_path.exists():
-            ignore_matcher = IgnoreMatcher.from_gitignore(gitignore_path)
-        else:
-            ignore_matcher = IgnoreMatcher(pkgmeta.ignore, self.source_dir)
+        ignore_matcher = build_ignore_matcher(self.source_dir, pkgmeta)
 
-        # Walk source directory and copy non-ignored files
-        for src_path in self.source_dir.rglob("*"):
-            if not src_path.is_file():
-                continue
+        # Walk source directory, pruning ignored directories, and copy files
+        for dirpath, dirnames, filenames in os.walk(self.source_dir):
+            current = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not ignore_matcher.is_ignored(current / d, is_dir=True)
+            ]
 
-            # Check if ignored
-            if ignore_matcher.is_ignored(src_path, is_dir=False):
-                continue
+            for filename in filenames:
+                src_path = current / filename
+                if ignore_matcher.is_ignored(src_path):
+                    continue
 
-            # Compute destination path
-            rel_path = src_path.relative_to(self.source_dir)
-            dest_path = staging_dir / rel_path
+                dest_path = staging_dir / src_path.relative_to(self.source_dir)
 
-            # Skip if file already exists (e.g., from externals)
-            if dest_path.exists():
-                continue
+                # Skip if file already exists (e.g., from externals)
+                if dest_path.exists():
+                    continue
 
-            # Copy file
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_path, dest_path)
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_path, dest_path)
 
     def _apply_move_folders(
         self, pkgmeta: PkgMeta, staging_dir: Path, package_name: str
@@ -1194,9 +1141,7 @@ class AddonChangeHandler(FileSystemEventHandler):
 
     DEBOUNCE_SECONDS = 1.0
 
-    def __init__(
-        self, source_dir: Path, ignore_matcher: IgnoreMatcher | None = None
-    ):
+    def __init__(self, source_dir: Path, ignore_matcher: IgnoreMatcher):
         super().__init__()
         self.source_dir = source_dir
         self.ignore_matcher = ignore_matcher
@@ -1206,20 +1151,7 @@ class AddonChangeHandler(FileSystemEventHandler):
 
     def _should_ignore(self, path: str) -> bool:
         """Check if path should be ignored."""
-        path_obj = Path(path)
-
-        # Always ignore hidden files and directories
-        if any(part.startswith(".") for part in path_obj.parts):
-            return True
-
-        # Check against ignore matcher
-        if self.ignore_matcher:
-            try:
-                return self.ignore_matcher.is_ignored(path_obj, path_obj.is_dir())
-            except (OSError, ValueError):
-                return False
-
-        return False
+        return self.ignore_matcher.is_ignored(Path(path))
 
     def on_any_event(self, event):
         """Handle any file system event."""
@@ -1277,7 +1209,13 @@ def build_and_deploy(
             addon_dirs = builder.build()
             deploy_addons(addon_dirs, target_dirs)
         return True
-    except RuntimeError as e:
+    except (
+        RuntimeError,
+        ValueError,
+        OSError,
+        yaml.YAMLError,
+        subprocess.CalledProcessError,
+    ) as e:
         print_error(str(e))
         return False
 
@@ -1286,17 +1224,11 @@ def watch_and_build(
     source_dir: Path, target_dirs: list[Path], force_refresh: bool = False
 ) -> int:
     """Watch for changes and rebuild automatically."""
-    # Load ignore patterns
-    gitignore_path = source_dir / ".gitignore"
-    if gitignore_path.exists():
-        ignore_matcher = IgnoreMatcher.from_gitignore(gitignore_path)
-    else:
-        pkgmeta_path = source_dir / ".pkgmeta"
-        if pkgmeta_path.exists():
-            pkgmeta = parse_pkgmeta(pkgmeta_path)
-            ignore_matcher = IgnoreMatcher(pkgmeta.ignore, source_dir)
-        else:
-            ignore_matcher = IgnoreMatcher([], source_dir)
+    try:
+        ignore_matcher = build_ignore_matcher(source_dir, load_pkgmeta(source_dir))
+    except (ValueError, OSError, yaml.YAMLError) as e:
+        print_error(f"Failed to load .pkgmeta: {e}")
+        return 1
 
     # Initial build
     if not build_and_deploy(source_dir, target_dirs, force_refresh):

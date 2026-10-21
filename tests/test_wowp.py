@@ -17,6 +17,7 @@ from wowp.cli import (
     PkgMeta,
     VcsType,
     _detect_vcs_type,
+    build_ignore_matcher,
     get_target_dirs,
     load_target_map,
     parse_pkgmeta,
@@ -251,6 +252,32 @@ class TestSvnUrlBuilding:
             with pytest.raises(ValueError, match="SVN revision must be numeric"):
                 fetcher._fetch_svn(ext, Path(tmpdir) / "out")
 
+    def test_groups_unpinned_trunk_externals(self, fetcher):
+        base = "https://repos.com/lib/trunk"
+        a = External("Libs/A", f"{base}/A", VcsType.SVN)
+        b = External("Libs/B", f"{base}/B", VcsType.SVN)
+        pinned = External("Libs/C", f"{base}/C", VcsType.SVN, commit="1234")
+        tagged = External("Libs/D", f"{base}/D", VcsType.SVN, tag="1.0")
+        git = External("Libs/E", "https://github.com/x/e.git", VcsType.GIT)
+
+        batches = fetcher.group_externals([a, pinned, b, tagged, git])
+        assert batches == [[a, b], [pinned], [tagged], [git]]
+
+    def test_group_missing_subdir_raises(self, tmp_path, monkeypatch):
+        fetcher = ExternalFetcher(ExternalsCache(cache_dir=tmp_path / "cache"))
+        base = "https://repos.com/lib/trunk"
+        batch = [
+            External("Libs/A", f"{base}/A", VcsType.SVN),
+            External("Libs/Typo", f"{base}/Typo", VcsType.SVN),
+        ]
+
+        def fake_checkout(cmd, *args, **kwargs):
+            (Path(cmd[-1]) / "A").mkdir(parents=True)
+
+        monkeypatch.setattr(fetcher, "_run_with_retry", fake_checkout)
+        with pytest.raises(RuntimeError, match="'Typo' not found"):
+            fetcher.fetch_batch(batch, tmp_path / "staging")
+
 
 # --- Cache Key Generation ---
 
@@ -329,18 +356,6 @@ class TestCacheLifecycle:
 
         assert cache.is_stale(ext)
 
-    def test_invalidate(self, tmp_path):
-        cache = ExternalsCache(cache_dir=tmp_path / "cache")
-        ext = External("Libs/X", "https://repos.com/lib", VcsType.GIT, tag="1.0")
-
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "file.lua").write_text("x")
-        cache.put(ext, src)
-
-        cache.invalidate(ext)
-        assert cache.get(ext) is None
-
     def test_clear_all(self, tmp_path):
         cache = ExternalsCache(cache_dir=tmp_path / "cache")
         ext = External("Libs/X", "https://repos.com/lib", VcsType.GIT, tag="1.0")
@@ -400,18 +415,26 @@ class TestIgnoreMatcher:
         matcher = IgnoreMatcher(["*"], tmp_path / "sub")
         assert not matcher.is_ignored(tmp_path / "outside.txt")
 
-    def test_from_gitignore(self, tmp_path):
+    def test_files_inside_ignored_directory(self, tmp_path):
+        matcher = IgnoreMatcher(["libs/", "docs"], tmp_path)
+        assert matcher.is_ignored(tmp_path / "libs" / "x.lua")
+        assert matcher.is_ignored(tmp_path / "docs" / "deep" / "x.txt")
+        assert not matcher.is_ignored(tmp_path / "src" / "libs.lua")
+
+    def test_hidden_base_dir_not_ignored(self, tmp_path):
+        base = tmp_path / ".local" / "MyAddon"
+        matcher = IgnoreMatcher([], base)
+        assert not matcher.is_ignored(base / "MyAddon.lua")
+
+    def test_build_ignore_matcher_merges_sources(self, tmp_path):
         (tmp_path / ".gitignore").write_text("*.pyc\n__pycache__/\n")
-        matcher = IgnoreMatcher.from_gitignore(tmp_path / ".gitignore")
+        pkgmeta = PkgMeta(ignore=["README.md", "tests"])
+        matcher = build_ignore_matcher(tmp_path, pkgmeta)
         assert matcher.is_ignored(tmp_path / "module.pyc")
         assert matcher.is_ignored(tmp_path / "__pycache__", is_dir=True)
+        assert matcher.is_ignored(tmp_path / "README.md")
+        assert matcher.is_ignored(tmp_path / "tests" / "test_x.lua")
         assert not matcher.is_ignored(tmp_path / "module.py")
-
-    def test_filter_paths(self, tmp_path):
-        matcher = IgnoreMatcher(["*.bak"], tmp_path)
-        paths = [tmp_path / "a.lua", tmp_path / "b.bak", tmp_path / "c.toc"]
-        result = matcher.filter_paths(paths)
-        assert [p.name for p in result] == ["a.lua", "c.toc"]
 
     def test_comment_and_blank_lines_skipped(self, tmp_path):
         matcher = IgnoreMatcher(["# comment", "", "  ", "*.log"], tmp_path)
@@ -455,6 +478,24 @@ class TestAddonBuilder:
 
         assert (addon_dirs[0] / "MyAddon.lua").exists()
         assert not (addon_dirs[0] / "backup.bak").exists()
+
+    def test_merges_pkgmeta_ignore_with_gitignore(self, tmp_path):
+        source = tmp_path / "source"
+        output = tmp_path / "output"
+        make_addon(source, {
+            "MyAddon.lua": "print('hello')",
+            ".gitignore": "*.bak\n",
+            ".pkgmeta": "package-as: MyAddon\nignore:\n  - docs\n",
+            "backup.bak": "junk",
+            "docs/guide.md": "docs",
+        })
+
+        builder = AddonBuilder(source, output)
+        addon_dirs = builder.build()
+
+        assert (addon_dirs[0] / "MyAddon.lua").exists()
+        assert not (addon_dirs[0] / "backup.bak").exists()
+        assert not (addon_dirs[0] / "docs").exists()
 
     def test_keyword_replacement_in_toc(self, tmp_path):
         source = tmp_path / "source"
