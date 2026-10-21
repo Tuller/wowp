@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from wowp.cli import (
+    BUNDLED_TARGETS_FILE,
     AddonBuilder,
     ExternalsCache,
     ExternalFetcher,
@@ -17,6 +18,7 @@ from wowp.cli import (
     VcsType,
     _detect_vcs_type,
     get_target_dirs,
+    load_target_map,
     parse_pkgmeta,
 )
 
@@ -536,31 +538,61 @@ move-folders:
 # --- Target Directory Resolution ---
 
 
+@pytest.fixture
+def target_map():
+    return load_target_map(BUNDLED_TARGETS_FILE)
+
+
 class TestTargetDirs:
-    def test_finds_existing_dirs(self, tmp_path):
+    def test_finds_existing_dirs(self, tmp_path, target_map):
         retail = tmp_path / "_retail_" / "Interface" / "AddOns"
         retail.mkdir(parents=True)
         classic = tmp_path / "_classic_" / "Interface" / "AddOns"
         classic.mkdir(parents=True)
 
-        result = get_target_dirs(tmp_path, ["mainline"], ["live"])
+        result = get_target_dirs(tmp_path, ["mainline"], ["live"], target_map)
         assert retail in result
 
-    def test_skips_missing_dirs(self, tmp_path):
+    def test_skips_missing_dirs(self, tmp_path, target_map):
         # No directories created
-        result = get_target_dirs(tmp_path, ["mainline"], ["live"])
+        result = get_target_dirs(tmp_path, ["mainline"], ["live"], target_map)
         assert result == []
 
-    def test_classic_live_includes_all_variants(self, tmp_path):
-        for name in ["classic", "classic_era", "anniversary"]:
+    def test_classic_live_includes_all_variants(self, tmp_path, target_map):
+        for name in ["classic", "classic_era", "anniversary", "forever"]:
             (tmp_path / f"_{name}_" / "Interface" / "AddOns").mkdir(parents=True)
 
-        result = get_target_dirs(tmp_path, ["classic"], ["live"])
-        assert len(result) == 3
+        result = get_target_dirs(tmp_path, ["classic"], ["live"], target_map)
+        assert len(result) == 4
 
-    def test_multiple_flavors_and_channels(self, tmp_path):
+    def test_multiple_flavors_and_channels(self, tmp_path, target_map):
         for name in ["retail", "ptr"]:
             (tmp_path / f"_{name}_" / "Interface" / "AddOns").mkdir(parents=True)
 
-        result = get_target_dirs(tmp_path, ["mainline"], ["live", "ptr"])
+        result = get_target_dirs(tmp_path, ["mainline"], ["live", "ptr"], target_map)
         assert len(result) >= 2
+
+
+class TestTargetConfig:
+    def test_bundled_defaults(self, target_map):
+        assert target_map["mainline"]["live"] == ["retail"]
+        assert "forever" in target_map["classic"]["live"]
+        assert "forever_ptr" in target_map["classic"]["ptr"]
+
+    def test_custom_config(self, tmp_path):
+        config = tmp_path / "targets.yaml"
+        config.write_text("classic:\n  live: [forever]\n")
+        (tmp_path / "_forever_" / "Interface" / "AddOns").mkdir(parents=True)
+        (tmp_path / "_classic_" / "Interface" / "AddOns").mkdir(parents=True)
+
+        target_map = load_target_map(config)
+        assert target_map == {"classic": {"live": ["forever"]}}
+
+        result = get_target_dirs(tmp_path, ["classic"], ["live"], target_map)
+        assert result == [tmp_path / "_forever_" / "Interface" / "AddOns"]
+
+    def test_invalid_config(self, tmp_path):
+        config = tmp_path / "targets.yaml"
+        config.write_text("classic: [forever]\n")
+        with pytest.raises(ValueError):
+            load_target_map(config)

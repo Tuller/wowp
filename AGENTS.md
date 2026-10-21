@@ -86,8 +86,10 @@ pytest
 
 **Deployment**
 - Target directories mapped by flavor (mainline/classic) and channel (live/ptr/beta/alpha)
+- Mapping lives in `src/wowp/targets.yaml` (bundled), loaded by `load_target_map()`; a user file at `~/.config/wowp/targets.yaml` replaces it
+- `--flavor`/`--channel` choices and `--<flavor>`/`--<channel>` shorthand flags are derived from the loaded config (`--retail` aliases `mainline`)
 - WoW addon directories have format: `WOW_HOME/_<target>_/Interface/AddOns`
-- Example targets: `retail`, `ptr`, `classic`, `classic_era`, `classic_ptr`, etc.
+- Example targets: `retail`, `ptr`, `classic`, `classic_era`, `anniversary`, `forever`, `classic_ptr`, etc.
 - Deploys all addons from build to all matching target directories
 
 ## Important Patterns

@@ -8,7 +8,7 @@ This iteration was mostly vibe coded, but works OK for my purposes.
 - Parses `.pkgmeta` files
 - Caches external dependencies for fast rebuilds
 - Supports Git and SVN externals
-- Deploys to multiple WoW clients (retail, classic, PTR, beta)
+- Deploys to multiple WoW clients (retail, classic, anniversary, forever, PTR, beta)
 - **Watch mode** - automatically rebuilds on file changes
 - Colored terminal output with progress indicators
 
@@ -60,6 +60,24 @@ wowp --cache-info          # Show cache statistics
 wowp --refresh-externals   # Force re-download all externals
 wowp --clear-cache         # Clear the cache
 ```
+
+## Target Configuration
+
+Flavors, channels, and the client directories they deploy to are defined in
+[`src/wowp/targets.yaml`](src/wowp/targets.yaml). Each name maps to
+`$WOW_HOME/_<name>_/Interface/AddOns`; directories that don't exist are skipped.
+
+```yaml
+classic:
+  live: [classic, classic_era, anniversary, forever]
+  ptr: [classic_ptr, classic_era_ptr, anniversary_ptr, forever_ptr]
+```
+
+To customize, copy that file to `~/.config/wowp/targets.yaml` (or
+`$XDG_CONFIG_HOME/wowp/targets.yaml`). If present, it replaces the bundled defaults
+entirely (so later additions to the bundled file won't reach you). The `--flavor`/`--channel`
+choices and the `--<flavor>`/`--<channel>` shorthand flags are generated from it; the default
+channel is the first one listed.
 
 ## Supported .pkgmeta Features
 

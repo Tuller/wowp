@@ -12,6 +12,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from importlib import resources
+from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -1044,46 +1046,65 @@ class AddonBuilder:
             file_path.write_text(content, encoding="utf-8")
 
 
-# Mapping of (flavor, channel) combinations to target directory names
-TARGET_MAP = {
-    ("mainline", "live"): ["retail"],
-    ("mainline", "ptr"): ["ptr", "xptr"],
-    ("mainline", "beta"): ["beta"],
-    ("mainline", "alpha"): ["alpha"],
-    ("classic", "live"): ["classic", "classic_era", "anniversary"],
-    ("classic", "ptr"): ["classic_ptr", "classic_era_ptr", "anniversary_ptr"],
-    ("classic", "beta"): ["classic_beta", "classic_era_beta", "anniversary_beta"],
-    ("classic", "alpha"): ["classic_alpha", "classic_era_alpha", "anniversary_alpha"],
-}
+USER_TARGETS_FILE = (
+    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    / "wowp"
+    / "targets.yaml"
+)
+BUNDLED_TARGETS_FILE = resources.files("wowp") / "targets.yaml"
+
+# flavor -> channel -> list of client directory names (e.g. "retail" -> _retail_)
+TargetMap = dict[str, dict[str, list[str]]]
 
 
-def parse_args() -> argparse.Namespace:
+def load_target_map(path: Path | Traversable | None = None) -> TargetMap:
+    """Load the target map from path, else the user config, else bundled defaults."""
+    if path is None:
+        path = USER_TARGETS_FILE if USER_TARGETS_FILE.exists() else BUNDLED_TARGETS_FILE
+
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict) or not all(
+        isinstance(channels, dict)
+        and all(isinstance(targets, list) for targets in channels.values())
+        for channels in data.values()
+    ):
+        raise ValueError(
+            f"Invalid targets config {path}: expected flavor -> channel -> list"
+        )
+    return data
+
+
+def parse_args(target_map: TargetMap) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="WoW Publisher")
+
+    flavors = list(target_map)
+    channels = list(
+        dict.fromkeys(channel for chans in target_map.values() for channel in chans)
+    )
 
     parser.add_argument(
         "--flavor",
-        choices=["mainline", "classic"],
+        choices=flavors,
         nargs="+",
-        help="Target WoW flavors (default: mainline classic)",
+        help=f"Target WoW flavors (default: {' '.join(flavors)})",
     )
     parser.add_argument(
         "--channel",
-        choices=["live", "ptr", "beta", "alpha"],
+        choices=channels,
         nargs="+",
-        help="Target release channels (default: live)",
+        help=f"Target release channels (default: {channels[0] if channels else ''})",
     )
 
-    # Convenience flags
-    parser.add_argument(
-        "--retail", "--mainline", action="append_const", const="mainline", dest="flavor"
-    )
-    parser.add_argument(
-        "--classic", action="append_const", const="classic", dest="flavor"
-    )
-    parser.add_argument("--live", action="append_const", const="live", dest="channel")
-    parser.add_argument("--ptr", action="append_const", const="ptr", dest="channel")
-    parser.add_argument("--beta", action="append_const", const="beta", dest="channel")
-    parser.add_argument("--alpha", action="append_const", const="alpha", dest="channel")
+    # Convenience flags, e.g. --classic, --ptr
+    for flavor in flavors:
+        aliases = ["--retail"] if flavor == "mainline" else []
+        parser.add_argument(
+            *aliases, f"--{flavor}", action="append_const", const=flavor, dest="flavor"
+        )
+    for channel in channels:
+        parser.add_argument(
+            f"--{channel}", action="append_const", const=channel, dest="channel"
+        )
 
     # Cache management flags
     parser.add_argument(
@@ -1110,9 +1131,9 @@ def parse_args() -> argparse.Namespace:
 
     # Apply defaults if no flags were used
     if not args.flavor:
-        args.flavor = ["mainline", "classic"]
+        args.flavor = flavors
     if not args.channel:
-        args.channel = ["live"]
+        args.channel = channels[:1]
 
     # Remove duplicates while preserving order
     args.flavor = list(dict.fromkeys(args.flavor))
@@ -1122,15 +1143,17 @@ def parse_args() -> argparse.Namespace:
 
 
 def get_target_dirs(
-    wow_home: Path, flavors: list[str], channels: list[str]
+    wow_home: Path,
+    flavors: list[str],
+    channels: list[str],
+    target_map: TargetMap,
 ) -> list[Path]:
     """Get target directories based on flavors and channels."""
     targets = set()
 
     for flavor in flavors:
         for channel in channels:
-            if (flavor, channel) in TARGET_MAP:
-                targets.update(TARGET_MAP[(flavor, channel)])
+            targets.update(target_map.get(flavor, {}).get(channel, []))
 
     return [
         target_dir
@@ -1307,7 +1330,13 @@ def watch_and_build(
 
 
 def main() -> int:
-    args = parse_args()
+    try:
+        target_map = load_target_map()
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        print_error(f"Failed to load targets config: {e}")
+        return 1
+
+    args = parse_args(target_map)
     cache = ExternalsCache()
 
     # Handle cache management commands
@@ -1343,7 +1372,7 @@ def main() -> int:
         print_error(f'World of Warcraft directory "{wow_home.absolute()}" not found.')
         return 1
 
-    target_dirs = get_target_dirs(wow_home, args.flavor, args.channel)
+    target_dirs = get_target_dirs(wow_home, args.flavor, args.channel, target_map)
     if not target_dirs:
         print_error(
             "No WoW installations found for the specified flavor/channel combination."
