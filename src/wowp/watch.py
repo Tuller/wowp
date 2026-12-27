@@ -20,11 +20,15 @@ def watch_changes(source_dir: Path, ignore_matcher: IgnoreMatcher) -> Iterator[b
     Yield regularly, with True when source files changed since the last yield.
 
     Watching starts at the first next(), and changes made while the caller is busy
-    are kept for the following one.
+    are kept for the following one. Edits to .pkgmeta and .gitignore count as
+    changes, and update the ignore rules.
     """
+    config_files = {source_dir / ".pkgmeta", source_dir / ".gitignore"}
 
     def is_source(_change: Change, path_str: str) -> bool:
         path = Path(path_str)
+        if path in config_files:
+            return True
         return not ignore_matcher.is_ignored(path, is_dir=path.is_dir())
 
     for changes in watch(
@@ -34,6 +38,13 @@ def watch_changes(source_dir: Path, ignore_matcher: IgnoreMatcher) -> Iterator[b
         rust_timeout=POLL_MS,
         yield_on_timeout=True,
     ):
+        if any(Path(path_str) in config_files for _, path_str in changes):
+            try:
+                ignore_matcher = build_ignore_matcher(
+                    source_dir, load_pkgmeta(source_dir)
+                )
+            except (ValueError, OSError, yaml.YAMLError):
+                pass  # Keep the old rules; the rebuild reports the error
         yield bool(changes)
 
 

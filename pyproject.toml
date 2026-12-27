@@ -26,4 +26,5 @@ extend-select = ["I", "UP", "B"]
 ignore = [
     "B904",   # errors are printed as one line, so chaining adds nothing
     "BLE001", # a failed external of any kind should stop the build cleanly
+    "TRY004", # malformed config is a ValueError, whichever way it is malformed
 ]

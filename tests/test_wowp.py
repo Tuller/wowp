@@ -204,6 +204,23 @@ ignore:
         assert result.ignore == []
         assert result.package_as == ""
 
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "package-as",
+            "externals: Libs",
+            "externals:\n  Libs/LibStub:",
+            "externals:\n  Libs/LibStub:\n    url: 5",
+            "move-folders:\n  MyAddon/Options:",
+            "ignore: docs",
+            "ignore:\n  -",
+        ],
+    )
+    def test_unfinished_pkgmeta_is_a_clean_error(self, tmp_path, content):
+        write_pkgmeta(tmp_path, content)
+        with pytest.raises(ValueError):
+            parse_pkgmeta(tmp_path / ".pkgmeta")
+
     def test_multiple_externals(self, tmp_path):
         write_pkgmeta(
             tmp_path,
@@ -595,6 +612,17 @@ class TestWatchChanges:
         assert changed()
         assert not changed()
 
+    def test_config_edits_count_and_update_ignore_rules(self, source, changed):
+        (source / ".pkgmeta").write_text("ignore: [MyAddon.lua]")
+        assert changed()
+        (source / "MyAddon.lua").write_text("now ignored")
+        assert not changed()
+        # An invalid edit still triggers a rebuild, but keeps the last good rules
+        (source / ".pkgmeta").write_text("ignore: oops")
+        assert changed()
+        (source / "MyAddon.lua").write_text("still ignored")
+        assert not changed()
+
     def test_reads_and_ignored_files_do_not_count(self, source, changed):
         (source / "MyAddon.lua").read_text()
         (source / "docs" / "guide.md").write_text("y")
@@ -721,6 +749,40 @@ move-folders:
         names = sorted(d.name for d in addon_dirs)
         assert "MyAddon_Options" in names
         assert (output / "MyAddon_Options" / "Options.lua").read_text() == "-- options"
+
+    @pytest.mark.parametrize(
+        ("leftover", "expected"),
+        [
+            ("MyAddon.toc", ["MyAddon", "MyAddon_Options"]),
+            ("README.md", ["MyAddon_Options"]),
+        ],
+    )
+    def test_move_folders_keeps_main_addon(self, tmp_path, leftover, expected):
+        source = make_addon(
+            tmp_path / "source",
+            {
+                leftover: "x",
+                "Options/Options.toc": "x",
+                ".pkgmeta": "package-as: MyAddon\n"
+                "move-folders:\n  MyAddon/Options: MyAddon_Options\n",
+            },
+        )
+        addon_dirs = AddonBuilder(source, tmp_path / "output").build()
+        assert [d.name for d in addon_dirs] == expected
+
+    def test_move_folders_onto_package_name(self, tmp_path):
+        source = make_addon(
+            tmp_path / "source",
+            {
+                "README.md": "x",
+                "MyAddon/MyAddon.toc": "x",
+                ".pkgmeta": "package-as: MyAddon\n"
+                "move-folders:\n  MyAddon/MyAddon: MyAddon\n",
+            },
+        )
+        addon_dirs = AddonBuilder(source, tmp_path / "output").build()
+        assert [d.name for d in addon_dirs] == ["MyAddon"]
+        assert [f.name for f in addon_dirs[0].iterdir()] == ["MyAddon.toc"]
 
     def test_hidden_files_excluded(self, tmp_path):
         source = tmp_path / "source"

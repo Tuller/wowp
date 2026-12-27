@@ -104,7 +104,7 @@ ruff format
 
 **Watch mode**
 - `watch_changes()` wraps the watchfiles library, which debounces changes and keeps those made during a build
-- Respects ignore patterns to avoid triggering on cache/build files
+- Respects ignore patterns to avoid triggering on cache/build files; editing `.pkgmeta` or `.gitignore` reloads them and rebuilds
 - Rebuilds automatically on changes, shows timestamp for each rebuild
 
 **Deployment**
@@ -118,7 +118,7 @@ ruff format
 ## Important Patterns
 
 ### Move-folders behavior
-When `.pkgmeta` has `move-folders`, the source files go into a package subdirectory first, then move-folders paths are relative to the staging root. This allows creating multi-addon packages from a single repository.
+When `.pkgmeta` has `move-folders`, the source files go into a package subdirectory first, then move-folders paths are relative to the staging root. This allows creating multi-addon packages from a single repository. Whatever remains in the package directory is deployed too if it has a top-level `.toc`.
 
 ### SVN optimization for WowAce/CurseForge
 Many WoW addon libraries are hosted on repos.wowace.com or repos.curseforge.com. When multiple externals come from the same base SVN URL (e.g., `https://repos.wowace.com/wow/libstub/trunk/`), the fetcher checks out the parent once and copies subdirectories to save bandwidth. Externals with a tag, branch, or commit are never grouped, since the shared checkout is always trunk HEAD.

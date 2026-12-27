@@ -148,6 +148,11 @@ class AddonBuilder:
         if package_dir.exists() and not any(package_dir.iterdir()):
             package_dir.rmdir()
 
+        # What's left is an addon itself if it has a TOC, and otherwise just
+        # leftovers such as a README
+        if package_dir not in addon_dirs and any(package_dir.glob("*.toc")):
+            addon_dirs.insert(0, package_dir)
+
         return addon_dirs
 
     def _cleanup_empty_dirs(self, root: Path) -> None:

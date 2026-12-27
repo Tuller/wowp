@@ -55,9 +55,12 @@ def _parse_external(dest_path: str, value: Any) -> External:
             dest_path=dest_path, url=value, vcs_type=_detect_vcs_type(value)
         )
 
+    if not isinstance(value, dict):
+        raise ValueError(f"External '{dest_path}': expected a URL or a mapping")
+
     # Expanded format with url, tag, branch, commit, type
-    url = value.get("url", "")
-    if not url or not url.strip():
+    url = value.get("url")
+    if not isinstance(url, str) or not url.strip():
         raise ValueError(
             f"External '{dest_path}': 'url' field is required and cannot be empty"
         )
@@ -95,16 +98,31 @@ def _parse_external(dest_path: str, value: Any) -> External:
 def parse_pkgmeta(pkgmeta_path: Path) -> PkgMeta:
     """Parse a .pkgmeta YAML file and return structured data."""
     data = yaml.safe_load(pkgmeta_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError(".pkgmeta: expected 'key: value' settings")
 
-    externals = []
-    for dest_path, value in (data.get("externals") or {}).items():
-        externals.append(_parse_external(dest_path, value))
+    externals = data.get("externals") or {}
+    if not isinstance(externals, dict):
+        raise ValueError(".pkgmeta: 'externals' must map folders to URLs")
+
+    move_folders = data.get("move-folders") or {}
+    if not isinstance(move_folders, dict) or not all(
+        isinstance(name, str) for pair in move_folders.items() for name in pair
+    ):
+        raise ValueError(".pkgmeta: 'move-folders' must map folders to folder names")
+
+    ignore = data.get("ignore") or []
+    if not isinstance(ignore, list) or not all(isinstance(p, str) for p in ignore):
+        raise ValueError(".pkgmeta: 'ignore' must be a list of patterns")
 
     return PkgMeta(
-        package_as=data.get("package-as", ""),
-        move_folders=data.get("move-folders") or {},
-        externals=externals,
-        ignore=data.get("ignore") or [],
+        package_as=str(data.get("package-as") or ""),
+        move_folders=move_folders,
+        externals=[
+            _parse_external(str(dest_path), value)
+            for dest_path, value in externals.items()
+        ],
+        ignore=ignore,
     )
 
 
