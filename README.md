@@ -26,7 +26,12 @@ pipx install .
 python3 -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
+
+pytest                       # Run tests
+ruff check && ruff format    # Lint and format
 ```
+
+See [AGENTS.md](AGENTS.md) for the module layout and design notes.
 
 ## Requirements
 

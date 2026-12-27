@@ -28,20 +28,42 @@ wowp --watch
 # Deploy to specific flavors/channels
 wowp --retail --ptr
 
+# Without the console script
+python -m wowp
+
 # Cache management
 wowp --cache-info
 wowp --refresh-externals
 wowp --clear-cache
 ```
 
-### Running tests
+### Tests, lint, format
 ```bash
 pytest
+ruff check
+ruff format
 ```
 
 ## Architecture
 
-### Core Components (all in src/wowp/cli.py)
+### Modules (src/wowp/)
+
+| Module | Responsibility |
+| --- | --- |
+| `cli.py` | Argument parsing, cache commands, `main()` |
+| `targets.py` | Load `targets.yaml`, resolve client directories |
+| `watch.py` | Watch mode |
+| `deploy.py` | `build_and_deploy()`: build to a temp dir, copy into clients |
+| `builder.py` | `AddonBuilder`: assemble a package |
+| `fetcher.py` | `ExternalFetcher` and SVN URL helpers |
+| `cache.py` | `ExternalsCache` |
+| `ignore.py` | `IgnoreMatcher` |
+| `pkgmeta.py` | `.pkgmeta` data model and parser |
+| `console.py` | Colors and status lines |
+
+`cli` sits at the top; `pkgmeta` and `console` import nothing from the package.
+
+### Core Components
 
 **PkgMeta & External parsing**
 - `parse_pkgmeta()` reads `.pkgmeta` YAML files

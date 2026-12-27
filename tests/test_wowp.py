@@ -1,28 +1,24 @@
 """Tests for wowp addon builder."""
 
 import json
-import tempfile
 import time
 from pathlib import Path
 
 import pytest
 
-from wowp.cli import (
-    BUNDLED_TARGETS_FILE,
-    AddonBuilder,
-    ExternalsCache,
-    ExternalFetcher,
+from wowp.builder import AddonBuilder
+from wowp.cache import ExternalsCache
+from wowp.cli import parse_args
+from wowp.fetcher import ExternalFetcher, build_svn_url, split_trunk_url
+from wowp.ignore import IgnoreMatcher, build_ignore_matcher
+from wowp.pkgmeta import (
     External,
-    IgnoreMatcher,
     PkgMeta,
     VcsType,
     _detect_vcs_type,
-    build_ignore_matcher,
-    get_target_dirs,
-    load_target_map,
     parse_pkgmeta,
 )
-
+from wowp.targets import BUNDLED_TARGETS_FILE, get_target_dirs, load_target_map
 
 # --- Helpers ---
 
@@ -49,10 +45,13 @@ class TestParsePkgMeta:
     """Test .pkgmeta parsing per the BigWigsMods packager spec."""
 
     def test_simple_string_external(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 externals:
   Libs/LibStub: https://repos.wowace.com/wow/libstub/trunk
-""")
+""",
+        )
         result = parse_pkgmeta(tmp_path / ".pkgmeta")
         assert len(result.externals) == 1
         ext = result.externals[0]
@@ -62,12 +61,15 @@ externals:
         assert ext.tag is None
 
     def test_expanded_external_with_tag(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 externals:
   Libs/LibStub:
     url: https://repos.curseforge.com/wow/libstub/trunk
     tag: 1.0
-""")
+""",
+        )
         result = parse_pkgmeta(tmp_path / ".pkgmeta")
         ext = result.externals[0]
         assert ext.tag == "1.0"  # YAML parses 1.0 as float; must be string
@@ -75,80 +77,104 @@ externals:
         assert ext.commit is None
 
     def test_expanded_external_with_branch(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 externals:
   Libs/LibStub:
     url: https://github.com/user/lib
     branch: develop
-""")
+""",
+        )
         ext = parse_pkgmeta(tmp_path / ".pkgmeta").externals[0]
         assert ext.branch == "develop"
         assert ext.vcs_type == VcsType.GIT
 
     def test_expanded_external_with_commit(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 externals:
   Libs/LibStub:
     url: https://github.com/user/lib
     commit: abc123def456
-""")
+""",
+        )
         ext = parse_pkgmeta(tmp_path / ".pkgmeta").externals[0]
         assert ext.commit == "abc123def456"
 
     def test_explicit_type_overrides_detection(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 externals:
   Libs/LibStub:
     url: https://example.com/repo
     type: svn
-""")
+""",
+        )
         ext = parse_pkgmeta(tmp_path / ".pkgmeta").externals[0]
         assert ext.vcs_type == VcsType.SVN
 
     def test_multiple_version_specifiers_rejected(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 externals:
   Libs/LibStub:
     url: https://repos.com/lib
     tag: 1.0
     branch: develop
-""")
+""",
+        )
         with pytest.raises(ValueError, match="Cannot specify multiple"):
             parse_pkgmeta(tmp_path / ".pkgmeta")
 
     def test_empty_url_rejected(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 externals:
   Libs/LibStub:
     url: ""
     tag: 1.0
-""")
+""",
+        )
         with pytest.raises(ValueError, match="'url' field is required"):
             parse_pkgmeta(tmp_path / ".pkgmeta")
 
     def test_missing_url_rejected(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 externals:
   Libs/LibStub:
     tag: 1.0
-""")
+""",
+        )
         with pytest.raises(ValueError, match="'url' field is required"):
             parse_pkgmeta(tmp_path / ".pkgmeta")
 
     def test_package_as(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 package-as: MyAddon
-""")
+""",
+        )
         result = parse_pkgmeta(tmp_path / ".pkgmeta")
         assert result.package_as == "MyAddon"
 
     def test_move_folders(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 package-as: MyAddon
 move-folders:
   MyAddon/Libs: MyAddon_Libs
   MyAddon/Options: MyAddon_Options
-""")
+""",
+        )
         result = parse_pkgmeta(tmp_path / ".pkgmeta")
         assert result.move_folders == {
             "MyAddon/Libs": "MyAddon_Libs",
@@ -156,12 +182,15 @@ move-folders:
         }
 
     def test_ignore_list(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 ignore:
   - CHANGELOG.md
   - tests
   - "*.txt"
-""")
+""",
+        )
         result = parse_pkgmeta(tmp_path / ".pkgmeta")
         assert result.ignore == ["CHANGELOG.md", "tests", "*.txt"]
 
@@ -174,7 +203,9 @@ ignore:
         assert result.package_as == ""
 
     def test_multiple_externals(self, tmp_path):
-        write_pkgmeta(tmp_path, """
+        write_pkgmeta(
+            tmp_path,
+            """
 externals:
   Libs/LibStub: https://repos.wowace.com/wow/libstub/trunk
   Libs/CallbackHandler:
@@ -183,7 +214,8 @@ externals:
   Libs/AceAddon:
     url: https://github.com/user/ace
     branch: main
-""")
+""",
+        )
         result = parse_pkgmeta(tmp_path / ".pkgmeta")
         assert len(result.externals) == 3
 
@@ -217,40 +249,76 @@ class TestSvnUrlBuilding:
     def fetcher(self):
         return ExternalFetcher(ExternalsCache())
 
-    def test_trunk_to_tag(self, fetcher):
-        assert fetcher._build_svn_url("https://repos.com/lib/trunk", tag="1.0") == \
-            "https://repos.com/lib/tags/1.0"
+    def test_trunk_to_tag(self):
+        assert (
+            build_svn_url("https://repos.com/lib/trunk", tag="1.0")
+            == "https://repos.com/lib/tags/1.0"
+        )
 
-    def test_trunk_to_branch(self, fetcher):
-        assert fetcher._build_svn_url("https://repos.com/lib/trunk", branch="dev") == \
-            "https://repos.com/lib/branches/dev"
+    def test_trunk_to_branch(self):
+        assert (
+            build_svn_url("https://repos.com/lib/trunk", branch="dev")
+            == "https://repos.com/lib/branches/dev"
+        )
 
-    def test_preserves_subdirectory(self, fetcher):
-        assert fetcher._build_svn_url("https://repos.com/lib/trunk/Sub", tag="1.0") == \
-            "https://repos.com/lib/tags/1.0/Sub"
+    def test_preserves_subdirectory(self):
+        assert (
+            build_svn_url("https://repos.com/lib/trunk/Sub", tag="1.0")
+            == "https://repos.com/lib/tags/1.0/Sub"
+        )
 
-    def test_replaces_existing_tag(self, fetcher):
-        assert fetcher._build_svn_url("https://repos.com/lib/tags/old", tag="new") == \
-            "https://repos.com/lib/tags/new"
+    def test_replaces_existing_tag(self):
+        assert (
+            build_svn_url("https://repos.com/lib/tags/old", tag="new")
+            == "https://repos.com/lib/tags/new"
+        )
 
-    def test_no_marker_appends(self, fetcher):
-        assert fetcher._build_svn_url("https://repos.com/lib", tag="1.0") == \
-            "https://repos.com/lib/tags/1.0"
+    def test_no_marker_appends(self):
+        assert (
+            build_svn_url("https://repos.com/lib", tag="1.0")
+            == "https://repos.com/lib/tags/1.0"
+        )
 
-    def test_unchanged_without_tag_or_branch(self, fetcher):
+    def test_unchanged_without_tag_or_branch(self):
         url = "https://repos.com/lib/tags/1.0"
-        assert fetcher._build_svn_url(url) == url
+        assert build_svn_url(url) == url
 
-    def test_svn_non_numeric_revision_rejected(self, fetcher):
+    def test_split_trunk_url(self):
+        base = "https://repos.com/lib/trunk"
+        assert split_trunk_url(base) == (base, "")
+        assert split_trunk_url(f"{base}/") == (base, "")
+        assert split_trunk_url(f"{base}/Lib/Core") == (base, "Lib/Core")
+        assert split_trunk_url("https://repos.com/lib/tags/1.0/Sub") is None
+        assert split_trunk_url("https://repos.com/trunks/lib") is None
+
+    def test_checkout_command_and_trunk_fallback(self, fetcher, tmp_path, monkeypatch):
+        """URLs without a marker try /trunk first, then the URL as given."""
+        commands = []
+
+        def fake_run(cmd, *args, **kwargs):
+            commands.append(cmd)
+            if cmd[-2].endswith("/trunk"):
+                raise RuntimeError("no trunk")
+
+        monkeypatch.setattr(fetcher, "_run_with_retry", fake_run)
+        url, dest = "https://repos.com/lib", tmp_path / "out"
+        fetcher._fetch_svn(External("Libs/X", url, VcsType.SVN, commit="42"), dest)
+
+        prefix = ["svn", "checkout", "-q", "--non-interactive", "-r42"]
+        assert commands == [
+            [*prefix, f"{url}/trunk", str(dest)],
+            [*prefix, url, str(dest)],
+        ]
+
+    def test_svn_non_numeric_revision_rejected(self, fetcher, tmp_path):
         ext = External(
             dest_path="Libs/LibStub",
             url="https://repos.com/lib/trunk",
             vcs_type=VcsType.SVN,
             commit="not-a-number",
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with pytest.raises(ValueError, match="SVN revision must be numeric"):
-                fetcher._fetch_svn(ext, Path(tmpdir) / "out")
+        with pytest.raises(ValueError, match="SVN revision must be numeric"):
+            fetcher._fetch_svn(ext, tmp_path / "out")
 
     def test_groups_unpinned_trunk_externals(self, fetcher):
         base = "https://repos.com/lib/trunk"
@@ -292,7 +360,9 @@ class TestCacheKeys:
     def test_tag_vs_branch_different_keys(self):
         cache = ExternalsCache()
         ext_tag = External("Libs/X", "https://repos.com/lib", VcsType.GIT, tag="v1")
-        ext_branch = External("Libs/X", "https://repos.com/lib", VcsType.GIT, branch="v1")
+        ext_branch = External(
+            "Libs/X", "https://repos.com/lib", VcsType.GIT, branch="v1"
+        )
         assert cache.get_cache_key(ext_tag) != cache.get_cache_key(ext_branch)
 
     def test_no_version_specifier_has_no_suffix(self):
@@ -449,11 +519,14 @@ class TestAddonBuilder:
     def test_copies_files_to_package_dir(self, tmp_path):
         source = tmp_path / "source"
         output = tmp_path / "output"
-        make_addon(source, {
-            "MyAddon.lua": "print('hello')",
-            "MyAddon.toc": "## Title: MyAddon",
-            ".pkgmeta": "package-as: MyAddon",
-        })
+        make_addon(
+            source,
+            {
+                "MyAddon.lua": "print('hello')",
+                "MyAddon.toc": "## Title: MyAddon",
+                ".pkgmeta": "package-as: MyAddon",
+            },
+        )
 
         builder = AddonBuilder(source, output)
         addon_dirs = builder.build()
@@ -466,12 +539,15 @@ class TestAddonBuilder:
     def test_respects_gitignore(self, tmp_path):
         source = tmp_path / "source"
         output = tmp_path / "output"
-        make_addon(source, {
-            "MyAddon.lua": "print('hello')",
-            ".gitignore": "*.bak\n",
-            ".pkgmeta": "package-as: MyAddon",
-            "backup.bak": "junk",
-        })
+        make_addon(
+            source,
+            {
+                "MyAddon.lua": "print('hello')",
+                ".gitignore": "*.bak\n",
+                ".pkgmeta": "package-as: MyAddon",
+                "backup.bak": "junk",
+            },
+        )
 
         builder = AddonBuilder(source, output)
         addon_dirs = builder.build()
@@ -482,13 +558,16 @@ class TestAddonBuilder:
     def test_merges_pkgmeta_ignore_with_gitignore(self, tmp_path):
         source = tmp_path / "source"
         output = tmp_path / "output"
-        make_addon(source, {
-            "MyAddon.lua": "print('hello')",
-            ".gitignore": "*.bak\n",
-            ".pkgmeta": "package-as: MyAddon\nignore:\n  - docs\n",
-            "backup.bak": "junk",
-            "docs/guide.md": "docs",
-        })
+        make_addon(
+            source,
+            {
+                "MyAddon.lua": "print('hello')",
+                ".gitignore": "*.bak\n",
+                ".pkgmeta": "package-as: MyAddon\nignore:\n  - docs\n",
+                "backup.bak": "junk",
+                "docs/guide.md": "docs",
+            },
+        )
 
         builder = AddonBuilder(source, output)
         addon_dirs = builder.build()
@@ -500,10 +579,13 @@ class TestAddonBuilder:
     def test_keyword_replacement_in_toc(self, tmp_path):
         source = tmp_path / "source"
         output = tmp_path / "output"
-        make_addon(source, {
-            "MyAddon.toc": "## Version: @project-version@",
-            ".pkgmeta": "package-as: MyAddon",
-        })
+        make_addon(
+            source,
+            {
+                "MyAddon.toc": "## Version: @project-version@",
+                ".pkgmeta": "package-as: MyAddon",
+            },
+        )
 
         builder = AddonBuilder(source, output)
         addon_dirs = builder.build()
@@ -515,9 +597,12 @@ class TestAddonBuilder:
     def test_no_pkgmeta_uses_dirname(self, tmp_path):
         source = tmp_path / "MyAddon"
         output = tmp_path / "output"
-        make_addon(source, {
-            "MyAddon.lua": "print('hello')",
-        })
+        make_addon(
+            source,
+            {
+                "MyAddon.lua": "print('hello')",
+            },
+        )
 
         builder = AddonBuilder(source, output)
         addon_dirs = builder.build()
@@ -528,15 +613,18 @@ class TestAddonBuilder:
     def test_move_folders(self, tmp_path):
         source = tmp_path / "source"
         output = tmp_path / "output"
-        make_addon(source, {
-            "Core.lua": "-- core",
-            "Options/Options.lua": "-- options",
-            ".pkgmeta": """
+        make_addon(
+            source,
+            {
+                "Core.lua": "-- core",
+                "Options/Options.lua": "-- options",
+                ".pkgmeta": """
 package-as: MyAddon
 move-folders:
   MyAddon/Options: MyAddon_Options
 """,
-        })
+            },
+        )
 
         builder = AddonBuilder(source, output)
         addon_dirs = builder.build()
@@ -548,11 +636,14 @@ move-folders:
     def test_hidden_files_excluded(self, tmp_path):
         source = tmp_path / "source"
         output = tmp_path / "output"
-        make_addon(source, {
-            "MyAddon.lua": "print('hello')",
-            ".pkgmeta": "package-as: MyAddon",
-            ".secret": "password123",
-        })
+        make_addon(
+            source,
+            {
+                "MyAddon.lua": "print('hello')",
+                ".pkgmeta": "package-as: MyAddon",
+                ".secret": "password123",
+            },
+        )
 
         builder = AddonBuilder(source, output)
         addon_dirs = builder.build()
@@ -637,3 +728,26 @@ class TestTargetConfig:
         config.write_text("classic: [forever]\n")
         with pytest.raises(ValueError):
             load_target_map(config)
+
+
+# --- Argument Parsing ---
+
+
+class TestParseArgs:
+    @pytest.fixture
+    def parse(self, monkeypatch, target_map):
+        def _parse(*argv):
+            monkeypatch.setattr("sys.argv", ["wowp", *argv])
+            return parse_args(target_map)
+
+        return _parse
+
+    def test_defaults(self, parse):
+        args = parse()
+        assert args.flavor == ["mainline", "classic"]
+        assert args.channel == ["live"]
+
+    def test_shorthand_flags(self, parse):
+        args = parse("--retail", "--mainline", "--ptr", "--beta")
+        assert args.flavor == ["mainline"]
+        assert args.channel == ["ptr", "beta"]

@@ -16,7 +16,14 @@ dependencies = [
 wowp = "wowp.cli:cli"
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "ruff"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B"]
+ignore = [
+    "B904",   # errors are printed as one line, so chaining adds nothing
+    "BLE001", # a failed external of any kind should stop the build cleanly
+]

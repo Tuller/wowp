@@ -1,0 +1,283 @@
+"""Fetching externals from Git and SVN."""
+
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from wowp.cache import META_FILENAME, ExternalsCache
+from wowp.pkgmeta import External, VcsType
+
+# Splits an SVN URL around its trunk, tags/NAME, or branches/NAME component
+_SVN_MARKER = re.compile(
+    r"(?P<repo>.*?)/(?:trunk|tags/[^/]+|branches/[^/]+)(?:/(?P<subdir>.*))?$"
+)
+
+
+def build_svn_url(url: str, tag: str | None = None, branch: str | None = None) -> str:
+    """
+    Point an SVN URL at a tag or branch, keeping any subdirectory.
+
+    build_svn_url("https://repos.com/lib/trunk/Sub", tag="1.0")
+    -> "https://repos.com/lib/tags/1.0/Sub"
+
+    build_svn_url("https://repos.com/lib", branch="dev")
+    -> "https://repos.com/lib/branches/dev"
+    """
+    if tag:
+        marker = f"tags/{tag}"
+    elif branch:
+        marker = f"branches/{branch}"
+    else:
+        return url
+
+    match = _SVN_MARKER.match(url)
+    if not match:
+        return f"{url.rstrip('/')}/{marker}"
+
+    new_url = f"{match['repo']}/{marker}"
+    return f"{new_url}/{match['subdir']}" if match["subdir"] else new_url
+
+
+def split_trunk_url(url: str) -> tuple[str, str] | None:
+    """
+    Split an SVN trunk URL into (trunk URL, subdirectory), or None if not trunk.
+
+    split_trunk_url("https://repos.com/lib/trunk/Sub")
+    -> ("https://repos.com/lib/trunk", "Sub")
+    """
+    match = re.match(r"(.*?/trunk)(?:/(.*))?$", url)
+    return (match[1], match[2] or "") if match else None
+
+
+def _shared_trunk_url(external: External) -> str | None:
+    """Return the trunk URL an external can share a checkout of, if any."""
+    pinned = external.tag or external.branch or external.commit
+    if external.vcs_type != VcsType.SVN or pinned:
+        return None
+    parts = split_trunk_url(external.url)
+    return parts[0] if parts else None
+
+
+class ExternalFetcher:
+    """Fetches external dependencies from Git and SVN."""
+
+    def __init__(self, cache: ExternalsCache):
+        self.cache = cache
+
+    def group_externals(self, externals: list[External]) -> list[list[External]]:
+        """
+        Split externals into fetch batches.
+
+        Unpinned SVN trunk externals sharing a base URL form one batch, fetched with
+        a single checkout of the base. Everything else is a batch of one.
+        """
+        svn_groups: dict[str, list[External]] = {}
+        singles: list[External] = []
+
+        for ext in externals:
+            base_url = _shared_trunk_url(ext)
+            if base_url:
+                svn_groups.setdefault(base_url, []).append(ext)
+            else:
+                singles.append(ext)
+
+        groups = [group for group in svn_groups.values() if len(group) > 1]
+        singles.extend(g[0] for g in svn_groups.values() if len(g) == 1)
+        return groups + [[ext] for ext in singles]
+
+    def fetch_batch(
+        self, batch: list[External], staging_dir: Path, force_refresh: bool = False
+    ) -> None:
+        """Fetch a batch produced by group_externals into staging_dir."""
+        if len(batch) == 1:
+            self.fetch(batch[0], staging_dir / batch[0].dest_path, force_refresh)
+            return
+
+        base_url = _shared_trunk_url(batch[0])
+        assert base_url is not None
+        self._fetch_svn_group(base_url, batch, staging_dir, force_refresh)
+
+    def _fetch_svn_group(
+        self,
+        base_url: str,
+        externals: list[External],
+        staging_dir: Path,
+        force_refresh: bool,
+    ) -> None:
+        """Fetch a group of externals from the same SVN base."""
+        # Check if all are cached
+        all_cached = all(
+            self.cache.get(ext) is not None and not force_refresh for ext in externals
+        )
+
+        if all_cached:
+            # Just copy from cache
+            for ext in externals:
+                dest_path = staging_dir / ext.dest_path
+                self._copy_from_cache(self.cache.get_cache_path(ext), dest_path)
+            return
+
+        # Fetch the base repo once
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base_path = Path(temp_dir) / "base"
+            self._svn_checkout(base_url, base_path, max_attempts=5)
+
+            # Copy each subdir and cache it
+            for ext in externals:
+                parts = split_trunk_url(ext.url)
+                assert parts is not None
+                subdir = parts[1]
+                src_path = base_path / subdir
+                if not src_path.exists():
+                    raise RuntimeError(f"'{subdir}' not found in {base_url}")
+
+                # Cache this external
+                self.cache.put(ext, src_path)
+                # Copy to destination
+                dest_path = staging_dir / ext.dest_path
+                self._copy_from_cache(self.cache.get_cache_path(ext), dest_path)
+
+    def fetch(
+        self, external: External, dest_dir: Path, force_refresh: bool = False
+    ) -> None:
+        """Fetch external to destination, using cache if available."""
+        # Check cache first
+        if not force_refresh:
+            cached_path = self.cache.get(external)
+            if cached_path:
+                self._copy_from_cache(cached_path, dest_dir)
+                return
+
+        # Fetch to temp directory, then cache
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir) / "fetch"
+            temp_path.mkdir()
+
+            if external.vcs_type == VcsType.GIT:
+                self._fetch_git(external, temp_path)
+            else:
+                self._fetch_svn(external, temp_path)
+
+            # Cache the fetched content
+            self.cache.put(external, temp_path)
+
+            # Copy to destination
+            self._copy_from_cache(self.cache.get_cache_path(external), dest_dir)
+
+    def _copy_from_cache(self, cache_path: Path, dest_dir: Path) -> None:
+        """Copy cached external to destination."""
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+
+        # Copy all files except our metadata
+        shutil.copytree(
+            cache_path, dest_dir, ignore=shutil.ignore_patterns(META_FILENAME)
+        )
+
+    def _fetch_git(self, external: External, dest_dir: Path) -> None:
+        """Clone Git repository."""
+        cmd = ["git", "clone", "-q"]
+
+        # Use shallow clone when possible
+        if external.tag:
+            cmd.extend(["--depth", "1", "--branch", external.tag])
+        elif external.branch:
+            cmd.extend(["--depth", "1", "--branch", external.branch])
+        elif not external.commit:
+            # No specific ref, shallow clone default branch
+            cmd.extend(["--depth", "1"])
+
+        cmd.extend([external.url, str(dest_dir)])
+
+        self._run_with_retry(cmd, f"git clone {external.url}")
+
+        # Full clone has the whole history, so a (possibly abbreviated) commit
+        # can be checked out directly
+        if external.commit:
+            subprocess.run(
+                ["git", "-C", str(dest_dir), "checkout", "-q", external.commit],
+                check=True,
+                capture_output=True,
+            )
+
+        # Clean up .git directory to save space
+        git_dir = dest_dir / ".git"
+        if git_dir.exists():
+            shutil.rmtree(git_dir)
+
+    def _fetch_svn(self, external: External, dest_dir: Path) -> None:
+        """Checkout SVN repository."""
+        if external.commit:
+            try:
+                int(external.commit)
+            except ValueError:
+                raise ValueError(
+                    f"SVN revision must be numeric, got: '{external.commit}' "
+                    f"for external '{external.dest_path}'"
+                )
+
+        url = build_svn_url(external.url, external.tag, external.branch)
+
+        # Without a trunk/tags/branches marker, try /trunk before the URL as given
+        urls = [url]
+        if not _SVN_MARKER.match(url):
+            urls.insert(0, url.rstrip("/") + "/trunk")
+
+        for i, try_url in enumerate(urls):
+            try:
+                self._svn_checkout(
+                    try_url, dest_dir, revision=external.commit, max_attempts=3
+                )
+                return
+            except RuntimeError:
+                if i == len(urls) - 1:
+                    raise
+                # Clean up partial checkout before trying next URL
+                if dest_dir.exists():
+                    shutil.rmtree(dest_dir)
+
+    def _svn_checkout(
+        self, url: str, dest_dir: Path, max_attempts: int, revision: str | None = None
+    ) -> None:
+        """Checkout an SVN URL and strip its .svn metadata."""
+        cmd = ["svn", "checkout", "-q", "--non-interactive"]
+        if revision:
+            cmd.append(f"-r{revision}")
+        cmd.extend([url, str(dest_dir)])
+
+        self._run_with_retry(
+            cmd, f"svn checkout {url}", max_attempts=max_attempts, cleanup_dir=dest_dir
+        )
+
+        for svn_dir in dest_dir.rglob(".svn"):
+            shutil.rmtree(svn_dir, ignore_errors=True)
+
+    def _run_with_retry(
+        self,
+        cmd: list[str],
+        description: str,
+        max_attempts: int = 5,
+        cleanup_dir: Path | None = None,
+    ) -> None:
+        """Run command with retry logic. Optionally cleans up directory before retry."""
+        last_error = None
+        for attempt in range(max_attempts):
+            try:
+                subprocess.run(cmd, check=True, capture_output=True, text=True)
+                return
+            except subprocess.CalledProcessError as e:
+                last_error = e
+                if attempt < max_attempts - 1:
+                    # Clean up directory before retry to prevent SVN locked state
+                    if cleanup_dir and cleanup_dir.exists():
+                        shutil.rmtree(cleanup_dir, ignore_errors=True)
+                        cleanup_dir.mkdir(parents=True, exist_ok=True)
+                    time.sleep(2**attempt)  # Exponential backoff: 1, 2, 4, 8 seconds
+
+        raise RuntimeError(
+            f"Failed to {description} after {max_attempts} attempts: {last_error.stderr if last_error else 'unknown error'}"
+        )

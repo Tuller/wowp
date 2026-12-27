@@ -1,0 +1,116 @@
+"""The .pkgmeta data model and parser."""
+
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+class VcsType(Enum):
+    GIT = "git"
+    SVN = "svn"
+
+
+@dataclass
+class External:
+    """Represents a single external dependency."""
+
+    dest_path: str  # e.g., "Addon/libs/LibStub"
+    url: str  # e.g., "https://repos.wowace.com/wow/libstub/tags/1.0"
+    vcs_type: VcsType
+    tag: str | None = None
+    branch: str | None = None
+    commit: str | None = None
+
+
+@dataclass
+class PkgMeta:
+    """Parsed .pkgmeta configuration."""
+
+    package_as: str = ""
+    move_folders: dict[str, str] = field(default_factory=dict)
+    externals: list[External] = field(default_factory=list)
+    ignore: list[str] = field(default_factory=list)
+
+
+def _detect_vcs_type(url: str) -> VcsType:
+    """Determine if URL is Git or SVN based on patterns."""
+    if url.endswith(".git"):
+        return VcsType.GIT
+    if "github.com" in url or "gitlab.com" in url:
+        return VcsType.GIT
+    # Check for SVN markers: /trunk, /tags/, /branches/ (with or without trailing slash)
+    if re.search(r"/(trunk|tags|branches)(/|$)", url):
+        return VcsType.SVN
+    return VcsType.GIT
+
+
+def _parse_external(dest_path: str, value: Any) -> External:
+    """Parse an external entry (simple string URL or expanded dict)."""
+    if isinstance(value, str):
+        return External(
+            dest_path=dest_path, url=value, vcs_type=_detect_vcs_type(value)
+        )
+
+    # Expanded format with url, tag, branch, commit, type
+    url = value.get("url", "")
+    if not url or not url.strip():
+        raise ValueError(
+            f"External '{dest_path}': 'url' field is required and cannot be empty"
+        )
+
+    vcs_type_str = value.get("type")
+    if vcs_type_str:
+        vcs_type = VcsType.GIT if vcs_type_str == "git" else VcsType.SVN
+    else:
+        vcs_type = _detect_vcs_type(url)
+
+    # Convert to strings, since YAML parses e.g. 1.0 as a float
+    tag, branch, commit = (
+        None if value.get(key) is None else str(value[key])
+        for key in ("tag", "branch", "commit")
+    )
+
+    # Validate that only one version specifier is provided
+    version_specifiers = [tag, branch, commit]
+    if sum(1 for v in version_specifiers if v is not None) > 1:
+        raise ValueError(
+            f"External '{dest_path}': Cannot specify multiple of tag/branch/commit. "
+            f"Only one version specifier should be provided."
+        )
+
+    return External(
+        dest_path=dest_path,
+        url=url,
+        vcs_type=vcs_type,
+        tag=tag,
+        branch=branch,
+        commit=commit,
+    )
+
+
+def parse_pkgmeta(pkgmeta_path: Path) -> PkgMeta:
+    """Parse a .pkgmeta YAML file and return structured data."""
+    data = yaml.safe_load(pkgmeta_path.read_text(encoding="utf-8")) or {}
+
+    externals = []
+    for dest_path, value in (data.get("externals") or {}).items():
+        externals.append(_parse_external(dest_path, value))
+
+    return PkgMeta(
+        package_as=data.get("package-as", ""),
+        move_folders=data.get("move-folders") or {},
+        externals=externals,
+        ignore=data.get("ignore") or [],
+    )
+
+
+def load_pkgmeta(source_dir: Path) -> PkgMeta:
+    """Parse source_dir/.pkgmeta, or return defaults if there is none."""
+    pkgmeta_path = source_dir / ".pkgmeta"
+    if pkgmeta_path.exists():
+        return parse_pkgmeta(pkgmeta_path)
+    return PkgMeta(package_as=source_dir.name)
