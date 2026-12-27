@@ -6,10 +6,18 @@ import subprocess
 from pathlib import Path
 
 from wowp.cache import ExternalsCache
-from wowp.console import Color, checkmark, colorize, error, status
+from wowp.console import (
+    Color,
+    checkmark,
+    colorize,
+    error,
+    print_warning,
+    status,
+)
 from wowp.fetcher import ExternalFetcher
 from wowp.ignore import build_ignore_matcher
 from wowp.pkgmeta import PkgMeta, load_pkgmeta
+from wowp.toc import has_matching_toc, infer_package_name
 
 
 def get_project_version(project_dir: Path) -> str:
@@ -40,7 +48,7 @@ class AddonBuilder:
     def build(self) -> list[Path]:
         """Build addon and return list of output directories."""
         pkgmeta = load_pkgmeta(self.source_dir)
-        package_name = pkgmeta.package_as or self.source_dir.name
+        package_name = pkgmeta.package_as or self._default_package_name(pkgmeta)
         version = get_project_version(self.source_dir)
         status("Building", f"{package_name} {colorize(version, Color.CYAN)}")
 
@@ -59,7 +67,22 @@ class AddonBuilder:
         addon_dirs = self._apply_move_folders(pkgmeta, staging_dir, package_name)
         self._replace_keywords(addon_dirs, version)
 
+        for addon_dir in addon_dirs:
+            if not has_matching_toc(addon_dir):
+                print_warning(
+                    f"{addon_dir.name} won't load in game: "
+                    f"it has no {addon_dir.name}.toc"
+                )
+
         return addon_dirs
+
+    def _default_package_name(self, pkgmeta: PkgMeta) -> str:
+        """Name the package after its TOC files, leaving out ignored ones."""
+        matcher = build_ignore_matcher(self.source_dir, pkgmeta)
+        tocs = [
+            toc for toc in self.source_dir.glob("*.toc") if not matcher.is_ignored(toc)
+        ]
+        return infer_package_name(tocs, self.source_dir)
 
     def _fetch_externals(self, pkgmeta: PkgMeta, staging_dir: Path) -> None:
         """Fetch all external dependencies."""

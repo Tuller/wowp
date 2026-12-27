@@ -35,7 +35,13 @@ class ExternalsCache:
         elif external.commit:
             version_spec = f"_commit-{external.commit}"
 
-        return f"{url_hash}_{dest_name}{version_spec}"
+        # Hashed, since it can contain slashes
+        path_spec = ""
+        if external.path:
+            path_hash = hashlib.sha256(external.path.encode()).hexdigest()[:12]
+            path_spec = f"_path-{path_hash}"
+
+        return f"{url_hash}_{dest_name}{version_spec}{path_spec}"
 
     def get_cache_path(self, external: External) -> Path:
         """Return cache path for an external."""
@@ -57,10 +63,10 @@ class ExternalsCache:
             return True
 
         # Tagged or commit-pinned externals never go stale
-        if external.tag or external.commit:
+        if external.is_pinned:
             return False
 
-        # Check age for trunk/branch externals
+        # Check age for trunk/branch/latest tag externals
         try:
             meta = json.loads(self.get_meta_path(external).read_text())
             age_hours = (time.time() - meta.get("fetched_at", 0)) / 3600
@@ -92,6 +98,7 @@ class ExternalsCache:
             "tag": external.tag,
             "branch": external.branch,
             "commit": external.commit,
+            "path": external.path,
             "vcs_type": external.vcs_type.value,
         }
         self.cache_dir.mkdir(parents=True, exist_ok=True)

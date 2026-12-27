@@ -91,8 +91,10 @@ If you have one, move your changes to `config.toml` and delete it.
 
 ## Supported .pkgmeta Features
 
-- `package-as` - Package name
-- `externals` - Git/SVN dependencies (simple and expanded format)
+- `package-as` - Package name. Defaults to the name of your `.toc` file, without game suffixes
+  such as `_Mainline`
+- `externals` - Git/SVN dependencies (simple and expanded format, with `tag`, `branch`, `commit`,
+  `type` and `path`). `tag: latest` uses the newest tag. Zip and Mercurial externals are not supported
 - `move-folders` - Directory restructuring for multi-addon packages
 - `ignore` - File patterns to exclude
 - `@project-version@` keyword replacement in TOC files
@@ -102,5 +104,5 @@ If you have one, move your changes to `config.toml` and delete it.
 External dependencies are cached at `~/.cache/wowp/externals/`:
 
 - Tagged or commit-pinned externals are cached forever
-- Trunk/branch externals expire after 24 hours
+- Trunk/branch/`tag: latest` externals expire after 24 hours
 - SVN repositories from the same base URL are fetched once and shared

@@ -59,9 +59,10 @@ ruff format
 | `cache.py` | `ExternalsCache` |
 | `ignore.py` | `IgnoreMatcher` |
 | `pkgmeta.py` | `.pkgmeta` data model and parser |
+| `toc.py` | Package name from TOC file names, folder/TOC name check |
 | `console.py` | Colors and status lines |
 
-`cli` sits at the top; `pkgmeta` and `console` import nothing from the package.
+`cli` sits at the top; `pkgmeta`, `toc` and `console` import nothing from the package.
 
 ### Core Components
 
@@ -69,12 +70,13 @@ ruff format
 - `parse_pkgmeta()` reads `.pkgmeta` YAML files
 - `External` dataclass represents a single external dependency (Git/SVN)
 - Supports both simple URL format and expanded format with tags/branches/commits
-- `_detect_vcs_type()` auto-detects Git vs SVN from URL patterns
+- `_detect_vcs_type()` auto-detects Git vs SVN from URL patterns; other types (`zip`, `hg`) are rejected
+- `path` selects a folder of the external; `tag: latest` means the newest tag, or the unpinned version if there are none (as in the BigWigs packager)
 
 **ExternalsCache**
 - Caches external dependencies at `~/.cache/wowp/externals/`
 - Uses SHA256 hash of URL + destination name as cache key
-- Tagged/commit-pinned externals cached forever; trunk/branch expire after 24h
+- Tagged/commit-pinned externals cached forever; trunk/branch/`tag: latest` expire after 24h
 - Stores metadata in `.wowp_meta.json` alongside cached content
 
 **ExternalFetcher**
@@ -95,11 +97,12 @@ ruff format
 **AddonBuilder**
 - Main build orchestrator using temporary staging directory
 - Build process:
-  1. Parse `.pkgmeta` to get package name, externals, move-folders, ignore patterns
+  1. Parse `.pkgmeta` to get package name (default: from the TOC file names), externals, move-folders, ignore patterns
   2. Fetch all externals to staging directory
   3. Copy addon source files (respecting ignore patterns)
   4. Apply `move-folders` mappings for multi-addon packages
   5. Replace `@project-version@` keyword in `.toc` files with git describe output
+  6. Warn about addon folders without a matching TOC, which the game won't load
 - Returns list of addon directories ready for deployment
 
 **Watch mode**

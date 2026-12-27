@@ -8,6 +8,7 @@ class Color(Enum):
     CYAN = "\033[96m"
     GREEN = "\033[92m"
     RED = "\033[91m"
+    YELLOW = "\033[93m"
     BOLD = "\033[1m"
     RESET = "\033[0m"
 
@@ -28,6 +29,10 @@ def error(text: str) -> str:
 
 def print_error(text: str) -> None:
     print(error(text), file=sys.stderr)
+
+
+def print_warning(text: str) -> None:
+    print(colorize(f"Warning: {text}", Color.YELLOW), file=sys.stderr)
 
 
 def success(text: str) -> str:

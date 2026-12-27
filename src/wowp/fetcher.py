@@ -6,10 +6,12 @@ import shutil
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import quote
 
 from wowp.cache import META_FILENAME, ExternalsCache
-from wowp.pkgmeta import External, VcsType
+from wowp.pkgmeta import LATEST_TAG, External, VcsType
 
 # Errors that retrying won't fix: a wrong URL, ref or revision, or denied access
 _PERMANENT_ERROR = re.compile(
@@ -20,7 +22,10 @@ _PERMANENT_ERROR = re.compile(
     r"|Authentication failed"
     r"|did not match any"  # git checkout of an unknown commit
     r"|E(?:160006|160013|170000|170001|180001|215004):"  # SVN equivalents
+    r"|W160013:"  # svn list of a missing path
 )
+
+_SVN_PATH_NOT_FOUND = re.compile(r"[EW]160013:|E170000:")
 
 # Splits an SVN URL around its trunk, tags/NAME, or branches/NAME component
 _SVN_MARKER = re.compile(
@@ -71,6 +76,16 @@ def _shared_trunk_url(external: External) -> str | None:
         return None
     parts = split_trunk_url(external.url)
     return parts[0] if parts else None
+
+
+def _select_path(root: Path, external: External) -> Path:
+    """Return the folder of a checkout that an external's 'path' refers to."""
+    if not external.path:
+        return root
+    selected = root / external.path
+    if not selected.is_dir():
+        raise RuntimeError(f"Folder '{external.path}' not found in {external.url}")
+    return selected
 
 
 class ExternalFetcher:
@@ -147,7 +162,7 @@ class ExternalFetcher:
                     raise RuntimeError(f"'{subdir}' not found in {base_url}")
 
                 # Cache this external
-                self.cache.put(ext, src_path)
+                self.cache.put(ext, _select_path(src_path, ext))
                 # Copy to destination
                 dest_path = staging_dir / ext.dest_path
                 self._copy_from_cache(self.cache.get_cache_path(ext), dest_path)
@@ -174,7 +189,7 @@ class ExternalFetcher:
                 self._fetch_svn(external, temp_path)
 
             # Cache the fetched content
-            self.cache.put(external, temp_path)
+            self.cache.put(external, _select_path(temp_path, external))
 
             # Copy to destination
             self._copy_from_cache(self.cache.get_cache_path(external), dest_dir)
@@ -195,7 +210,11 @@ class ExternalFetcher:
         cmd = ["git", "clone", "-q"]
 
         # Use shallow clone when possible
-        if external.tag:
+        if external.tag == LATEST_TAG:
+            # Same depth as the BigWigs packager, to pick the same tag. This gets
+            # the tags on the default branch's last 50 commits.
+            cmd.extend(["--depth", "50"])
+        elif external.tag:
             cmd.extend(["--depth", "1", "--branch", external.tag])
         elif external.branch:
             cmd.extend(["--depth", "1", "--branch", external.branch])
@@ -207,12 +226,15 @@ class ExternalFetcher:
 
         self._run_with_retry(cmd, f"git clone {external.url}")
 
-        # Full clone has the whole history, so a (possibly abbreviated) commit
-        # can be checked out directly
-        if external.commit:
+        # The clone has the newest tag, or for a (possibly abbreviated) commit the
+        # whole history, so either can be checked out directly
+        ref = external.commit
+        if external.tag == LATEST_TAG:
+            ref = self._latest_git_tag(dest_dir)
+        if ref:
             self._run_with_retry(
-                ["git", "-C", str(dest_dir), "checkout", "-q", external.commit],
-                f"git checkout {external.commit} from {external.url}",
+                ["git", "-C", str(dest_dir), "checkout", "-q", ref],
+                f"git checkout {ref} from {external.url}",
                 max_attempts=1,
             )
 
@@ -220,6 +242,31 @@ class ExternalFetcher:
         git_dir = dest_dir / ".git"
         if git_dir.exists():
             shutil.rmtree(git_dir)
+
+    def _latest_git_tag(self, repo_dir: Path) -> str:
+        """Return the ref of a clone's newest tag, or "" if it has no tags."""
+        cmd = ["git", "-C", str(repo_dir), "for-each-ref", "refs/tags"]
+        cmd += ["--sort=-creatordate", "--count=1", "--format=%(refname)"]
+        return self._run_with_retry(cmd, "list git tags", max_attempts=1).strip()
+
+    def _latest_svn_tag(self, url: str) -> str | None:
+        """Return the most recently changed tag, or None if there are no tags."""
+        match = _SVN_MARKER.match(url)
+        repo_url = match["repo"] if match else url.rstrip("/")
+        cmd = ["svn", "list", "--xml", "--non-interactive", f"{repo_url}/tags"]
+        try:
+            listing = self._run_with_retry(cmd, f"svn list {repo_url}/tags")
+        except RuntimeError as e:
+            if _SVN_PATH_NOT_FOUND.search(str(e)):
+                return None
+            raise
+
+        revisions = {
+            entry.findtext("name", ""): int(entry.find("commit").get("revision"))
+            for entry in ET.fromstring(listing).iter("entry")
+            if entry.get("kind") == "dir"
+        }
+        return quote(max(revisions, key=revisions.get)) if revisions else None
 
     def _fetch_svn(self, external: External, dest_dir: Path) -> None:
         """Checkout SVN repository."""
@@ -232,7 +279,10 @@ class ExternalFetcher:
                     f"for external '{external.dest_path}'"
                 )
 
-        url = build_svn_url(external.url, external.tag, external.branch)
+        tag = external.tag
+        if tag == LATEST_TAG:
+            tag = self._latest_svn_tag(external.url)
+        url = build_svn_url(external.url, tag, external.branch)
 
         # Without a trunk/tags/branches marker, try /trunk before the URL as given
         urls = [url]
@@ -274,9 +324,9 @@ class ExternalFetcher:
         description: str,
         max_attempts: int = 5,
         cleanup_dir: Path | None = None,
-    ) -> None:
+    ) -> str:
         """
-        Run a command, retrying failures that may be temporary.
+        Run a command, retrying failures that may be temporary. Returns its output.
 
         cleanup_dir is emptied before each retry, to prevent an SVN locked state.
         """
@@ -289,7 +339,7 @@ class ExternalFetcher:
                 cmd, check=False, capture_output=True, text=True, env=env
             )
             if result.returncode == 0:
-                return
+                return result.stdout
 
             message = result.stderr.strip() or f"exit code {result.returncode}"
             if _PERMANENT_ERROR.search(message):

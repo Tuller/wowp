@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -12,6 +12,10 @@ import yaml
 class VcsType(Enum):
     GIT = "git"
     SVN = "svn"
+
+
+# As a tag, this means the newest one instead of a tag with that name
+LATEST_TAG = "latest"
 
 
 @dataclass
@@ -24,6 +28,12 @@ class External:
     tag: str | None = None
     branch: str | None = None
     commit: str | None = None
+    path: str | None = None  # Folder within the repository to use, if not all of it
+
+    @property
+    def is_pinned(self) -> bool:
+        """Whether this always refers to the same content."""
+        return bool(self.commit or (self.tag and self.tag != LATEST_TAG))
 
 
 @dataclass
@@ -48,28 +58,51 @@ def _detect_vcs_type(url: str) -> VcsType:
     return VcsType.GIT
 
 
+def _parse_vcs_type(dest_path: str, url: str, type_name: Any = None) -> VcsType:
+    """Return the explicit type if there is one, and otherwise guess from the URL."""
+    if type_name is None:
+        if not url.lower().endswith(".zip"):
+            return _detect_vcs_type(url)
+        type_name = "zip"
+    try:
+        return VcsType(type_name)
+    except ValueError:
+        raise ValueError(
+            f"External '{dest_path}': type '{type_name}' is not supported. "
+            f"Use 'git' or 'svn'."
+        )
+
+
+def _parse_path(dest_path: str, value: Any) -> str | None:
+    """Normalize an external's 'path', which must stay inside the repository."""
+    if value is None:
+        return None
+    path = PurePosixPath(str(value).strip())
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(
+            f"External '{dest_path}': 'path' must be a folder inside the repository"
+        )
+    return str(path) if path.parts else None
+
+
 def _parse_external(dest_path: str, value: Any) -> External:
     """Parse an external entry (simple string URL or expanded dict)."""
     if isinstance(value, str):
         return External(
-            dest_path=dest_path, url=value, vcs_type=_detect_vcs_type(value)
+            dest_path=dest_path, url=value, vcs_type=_parse_vcs_type(dest_path, value)
         )
 
     if not isinstance(value, dict):
         raise ValueError(f"External '{dest_path}': expected a URL or a mapping")
 
-    # Expanded format with url, tag, branch, commit, type
+    # Expanded format with url, tag, branch, commit, type, path
     url = value.get("url")
     if not isinstance(url, str) or not url.strip():
         raise ValueError(
             f"External '{dest_path}': 'url' field is required and cannot be empty"
         )
 
-    vcs_type_str = value.get("type")
-    if vcs_type_str:
-        vcs_type = VcsType.GIT if vcs_type_str == "git" else VcsType.SVN
-    else:
-        vcs_type = _detect_vcs_type(url)
+    vcs_type = _parse_vcs_type(dest_path, url, value.get("type"))
 
     # Convert to strings, since YAML parses e.g. 1.0 as a float
     tag, branch, commit = (
@@ -92,6 +125,7 @@ def _parse_external(dest_path: str, value: Any) -> External:
         tag=tag,
         branch=branch,
         commit=commit,
+        path=_parse_path(dest_path, value.get("path")),
     )
 
 
@@ -131,4 +165,4 @@ def load_pkgmeta(source_dir: Path) -> PkgMeta:
     pkgmeta_path = source_dir / ".pkgmeta"
     if pkgmeta_path.exists():
         return parse_pkgmeta(pkgmeta_path)
-    return PkgMeta(package_as=source_dir.name)
+    return PkgMeta()

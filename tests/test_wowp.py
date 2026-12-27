@@ -1,6 +1,8 @@
 """Tests for wowp addon builder."""
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import time
@@ -21,6 +23,7 @@ from wowp.pkgmeta import (
     parse_pkgmeta,
 )
 from wowp.targets import get_target_dirs, load_target_map
+from wowp.toc import has_matching_toc, infer_package_name
 from wowp.watch import watch_changes
 
 # --- Helpers ---
@@ -118,6 +121,36 @@ externals:
         )
         ext = parse_pkgmeta(tmp_path / ".pkgmeta").externals[0]
         assert ext.vcs_type == VcsType.SVN
+
+    @pytest.mark.parametrize(
+        "external",
+        [
+            "{url: 'https://example.com/repo', type: hg}",
+            "{url: 'https://example.com/repo', type: zip}",
+            "https://github.com/user/lib/releases/download/v1/lib.zip",
+        ],
+    )
+    def test_unsupported_type_rejected(self, tmp_path, external):
+        path = write_pkgmeta(tmp_path, f"externals:\n  Libs/X: {external}\n")
+        with pytest.raises(ValueError, match="'Libs/X': type '(hg|zip)' is not supp"):
+            parse_pkgmeta(path)
+
+    @pytest.mark.parametrize(
+        ("value", "expected"), [("Lib/Core/", "Lib/Core"), (".", None), ("1.0", "1.0")]
+    )
+    def test_external_path(self, tmp_path, value, expected):
+        path = write_pkgmeta(
+            tmp_path, f"externals:\n  X: {{url: 'https://x.com/x', path: {value}}}\n"
+        )
+        assert parse_pkgmeta(path).externals[0].path == expected
+
+    @pytest.mark.parametrize("value", ["../other", "/etc", "a/../../b"])
+    def test_external_path_outside_repo_rejected(self, tmp_path, value):
+        path = write_pkgmeta(
+            tmp_path, f"externals:\n  X: {{url: 'https://x.com/x', path: {value}}}\n"
+        )
+        with pytest.raises(ValueError, match="inside the repository"):
+            parse_pkgmeta(path)
 
     def test_multiple_version_specifiers_rejected(self, tmp_path):
         write_pkgmeta(
@@ -425,6 +458,116 @@ class TestRunWithRetry:
         assert sleeps == []
 
 
+# --- Fetching from real repositories ---
+
+
+def run(*cmd, cwd=None, **env):
+    subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, env=os.environ | env)
+
+
+@pytest.fixture
+def fetch(tmp_path):
+    """Return a function that fetches an external and lists its files."""
+    fetcher = ExternalFetcher(ExternalsCache(cache_dir=tmp_path / "cache"))
+
+    def _fetch(*args, **kwargs):
+        dest = tmp_path / "out"
+        fetcher.fetch(External("Libs/X", *args, **kwargs), dest)
+        return {p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()}
+
+    return _fetch
+
+
+class TestFetchGit:
+    @pytest.fixture
+    def repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        run("git", "init", "-q", cwd=repo)
+        return repo
+
+    def commit(self, repo, filename, day, tag=None):
+        make_addon(repo, {filename: "x"})
+        date = f"2024-01-{day:02}T00:00:00Z"
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        git += ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+        run("git", "add", ".", cwd=repo)
+        run(*git, "commit", "-qm", "x", cwd=repo, GIT_COMMITTER_DATE=date)
+        if tag:
+            run(*git, "tag", tag, cwd=repo)
+
+    def test_latest_tag_is_newest_by_date(self, repo, fetch):
+        self.commit(repo, "a.lua", 1, tag="v9")
+        self.commit(repo, "b.lua", 2, tag="v10")
+        self.commit(repo, "untagged.lua", 3)
+        url = f"file://{repo}"
+        assert fetch(url, VcsType.GIT, tag="latest") == {"a.lua", "b.lua"}
+
+    def test_latest_tag_ignores_tags_over_50_commits_old(self, repo, fetch):
+        """The packager does the same, and uses HEAD instead."""
+        self.commit(repo, "a.lua", 1, tag="v1")
+        for i in range(50):
+            self.commit(repo, f"{i}.lua", 2)
+        assert len(fetch(f"file://{repo}", VcsType.GIT, tag="latest")) == 51
+
+    def test_latest_tag_without_tags_uses_head(self, repo, fetch):
+        self.commit(repo, "a.lua", 1)
+        assert fetch(f"file://{repo}", VcsType.GIT, tag="latest") == {"a.lua"}
+
+    def test_path(self, repo, fetch):
+        self.commit(repo, "Lib/a.lua", 1)
+        self.commit(repo, "README.md", 2)
+        url = f"file://{repo}"
+        assert fetch(url, VcsType.GIT) == {"Lib/a.lua", "README.md"}
+        assert fetch(url, VcsType.GIT, path="Lib") == {"a.lua"}
+        with pytest.raises(RuntimeError, match="'Typo' not found"):
+            fetch(url, VcsType.GIT, path="Typo")
+
+
+@pytest.mark.skipif(not shutil.which("svnadmin"), reason="needs svn")
+class TestFetchSvn:
+    @pytest.fixture
+    def url(self, tmp_path):
+        run("svnadmin", "create", str(tmp_path / "repo"))
+        url = f"file://{tmp_path / 'repo'}"
+        run("svn", "mkdir", "-qm", "x", "--parents", f"{url}/trunk/Lib")
+        self.add(tmp_path, f"{url}/trunk/Lib/a.lua")
+        return url
+
+    def add(self, tmp_path, url):
+        (tmp_path / "file").write_text("x")
+        run("svn", "import", "-qm", "x", str(tmp_path / "file"), url)
+
+    def test_latest_tag(self, tmp_path, url, fetch):
+        run("svn", "mkdir", "-qm", "x", f"{url}/tags")
+        run("svn", "cp", "-qm", "x", f"{url}/trunk", f"{url}/tags/v9")
+        self.add(tmp_path, f"{url}/trunk/Lib/b.lua")
+        run("svn", "cp", "-qm", "x", f"{url}/trunk", f"{url}/tags/v10 beta")
+        self.add(tmp_path, f"{url}/trunk/Lib/untagged.lua")
+
+        expected = {"a.lua", "b.lua"}
+        assert fetch(f"{url}/trunk/Lib", VcsType.SVN, tag="latest") == expected
+        assert fetch(url, VcsType.SVN, tag="latest", path="Lib") == expected
+
+    @pytest.mark.parametrize("empty_tags_dir", [True, False])
+    def test_latest_tag_without_tags_uses_trunk(self, url, fetch, empty_tags_dir):
+        if empty_tags_dir:
+            run("svn", "mkdir", "-qm", "x", f"{url}/tags")
+        assert fetch(f"{url}/trunk", VcsType.SVN, tag="latest") == {"Lib/a.lua"}
+
+    def test_path_in_shared_checkout(self, tmp_path, url):
+        fetcher = ExternalFetcher(ExternalsCache(cache_dir=tmp_path / "cache"))
+        batch = [
+            External("All", f"{url}/trunk", VcsType.SVN),
+            External("Lib", f"{url}/trunk", VcsType.SVN, path="Lib"),
+        ]
+        assert fetcher.group_externals(batch) == [batch]
+        for _ in range(2):  # fetched, then from the cache
+            fetcher.fetch_batch(batch, tmp_path / "out")
+            assert (tmp_path / "out/All/Lib/a.lua").exists()
+            assert (tmp_path / "out/Lib/a.lua").exists()
+
+
 # --- Cache Key Generation ---
 
 
@@ -442,6 +585,16 @@ class TestCacheKeys:
             "Libs/X", "https://repos.com/lib", VcsType.GIT, branch="v1"
         )
         assert cache.get_cache_key(ext_tag) != cache.get_cache_key(ext_branch)
+
+    def test_different_paths_different_keys(self):
+        cache = ExternalsCache()
+        keys = {
+            cache.get_cache_key(
+                External("Libs/X", "https://repos.com/lib", VcsType.GIT, path=path)
+            )
+            for path in (None, "a/b", "a-b")
+        }
+        assert len(keys) == 3
 
     def test_no_version_specifier_has_no_suffix(self):
         cache = ExternalsCache()
@@ -487,9 +640,10 @@ class TestCacheLifecycle:
 
         assert not cache.is_stale(ext)
 
-    def test_trunk_external_goes_stale(self, tmp_path):
+    @pytest.mark.parametrize("tag", [None, "latest"])
+    def test_unpinned_external_goes_stale(self, tmp_path, tag):
         cache = ExternalsCache(cache_dir=tmp_path / "cache")
-        ext = External("Libs/X", "https://repos.com/lib/trunk", VcsType.SVN)
+        ext = External("Libs/X", "https://repos.com/lib/trunk", VcsType.SVN, tag=tag)
 
         src = tmp_path / "src"
         src.mkdir()
@@ -688,6 +842,44 @@ class TestWatchChanges:
         assert not changed()
 
 
+# --- TOC names ---
+
+
+class TestTocNames:
+    @pytest.mark.parametrize(
+        ("dir_name", "tocs", "expected"),
+        [
+            ("checkout", ["MyAddon"], "MyAddon"),
+            ("checkout", ["MyAddon_Mainline", "MyAddon-Classic"], "MyAddon"),
+            ("checkout", ["MyAddon_Options"], "MyAddon_Options"),
+            ("MyAddon_Classic", ["MyAddon_Classic"], "MyAddon_Classic"),
+            ("MyAddon_Classic", ["MyAddon", "MyAddon_Classic"], "MyAddon"),
+            ("MyAddon", ["MyAddon", "Other"], "MyAddon"),
+            ("checkout", [], "checkout"),
+        ],
+    )
+    def test_infer_package_name(self, dir_name, tocs, expected):
+        paths = [Path(f"{name}.toc") for name in tocs]
+        assert infer_package_name(paths, Path(dir_name)) == expected
+
+    def test_ambiguous_names_rejected(self):
+        with pytest.raises(ValueError, match=r"\(A, B\).*package-as"):
+            infer_package_name([Path("A.toc"), Path("B.toc")], Path("checkout"))
+
+    @pytest.mark.parametrize(
+        ("toc", "expected"),
+        [
+            ("MyAddon", True),
+            ("myaddon_mainline", True),
+            ("MyAddon_Options", False),
+            ("Other", False),
+        ],
+    )
+    def test_has_matching_toc(self, tmp_path, toc, expected):
+        make_addon(tmp_path / "MyAddon", {f"{toc}.toc": ""})
+        assert has_matching_toc(tmp_path / "MyAddon") is expected
+
+
 # --- AddonBuilder ---
 
 
@@ -769,6 +961,23 @@ class TestAddonBuilder:
         content = (addon_dirs[0] / "MyAddon.toc").read_text()
         assert "@project-version@" not in content
         assert "## Version:" in content
+
+    @pytest.mark.parametrize("pkgmeta", [None, "ignore: [Dev.toc]"])
+    def test_package_named_after_toc(self, tmp_path, capsys, pkgmeta):
+        source = make_addon(tmp_path / "checkout", {"MyAddon.toc": "x"})
+        if pkgmeta:
+            make_addon(source, {".pkgmeta": pkgmeta, "Dev.toc": "x"})
+        addon_dirs = AddonBuilder(source, tmp_path / "output").build()
+        assert [d.name for d in addon_dirs] == ["MyAddon"]
+        assert capsys.readouterr().err == ""
+
+    def test_warns_about_folder_without_matching_toc(self, tmp_path, capsys):
+        source = make_addon(
+            tmp_path / "source",
+            {"MyAddon.toc": "x", ".pkgmeta": "package-as: MyAdon"},
+        )
+        AddonBuilder(source, tmp_path / "output").build()
+        assert "MyAdon won't load in game" in capsys.readouterr().err
 
     def test_no_pkgmeta_uses_dirname(self, tmp_path):
         source = tmp_path / "MyAddon"
