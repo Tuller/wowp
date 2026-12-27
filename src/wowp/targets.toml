@@ -1,0 +1,17 @@
+# Maps flavor -> channel -> client directory names under WOW_HOME.
+# A name like "retail" corresponds to WOW_HOME/_retail_/Interface/AddOns.
+#
+# To customize, override individual channels in ~/.config/wowp/config.toml
+# (or $XDG_CONFIG_HOME/wowp/config.toml), under [targets.<flavor>].
+
+[mainline]
+live = ["retail"]
+ptr = ["ptr", "xptr"]
+beta = ["beta"]
+alpha = ["alpha"]
+
+[classic]
+live = ["classic", "classic_era", "anniversary", "forever"]
+ptr = ["classic_ptr", "classic_era_ptr", "anniversary_ptr", "forever_ptr"]
+beta = ["classic_beta", "classic_era_beta", "anniversary_beta", "forever_beta"]
+alpha = ["classic_alpha", "classic_era_alpha", "anniversary_alpha", "forever_alpha"]

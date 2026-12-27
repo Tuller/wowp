@@ -84,6 +84,10 @@ class IgnoreMatcher:
                     i = j
                 else:
                     result.append(re.escape(c))
+            elif c == "\\" and i + 1 < n:
+                # Backslash makes the next character literal
+                i += 1
+                result.append(re.escape(pattern[i]))
             elif c in ".^$+{}|()\\":
                 result.append("\\" + c)
             else:

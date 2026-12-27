@@ -69,20 +69,24 @@ wowp --clear-cache         # Clear the cache
 ## Target Configuration
 
 Flavors, channels, and the client directories they deploy to are defined in
-[`src/wowp/targets.yaml`](src/wowp/targets.yaml). Each name maps to
+[`src/wowp/targets.toml`](src/wowp/targets.toml). Each name maps to
 `$WOW_HOME/_<name>_/Interface/AddOns`; directories that don't exist are skipped.
 
-```yaml
-classic:
-  live: [classic, classic_era, anniversary, forever]
-  ptr: [classic_ptr, classic_era_ptr, anniversary_ptr, forever_ptr]
+To customize, create `~/.config/wowp/config.toml` (or `$XDG_CONFIG_HOME/wowp/config.toml`)
+with just the channels you want to change:
+
+```toml
+[targets.classic]
+live = ["classic_era"]  # replaces the default classic/live list
+ptr = []                # never deploy to classic PTR clients
 ```
 
-To customize, copy that file to `~/.config/wowp/targets.yaml` (or
-`$XDG_CONFIG_HOME/wowp/targets.yaml`). If present, it replaces the bundled defaults
-entirely (so later additions to the bundled file won't reach you). The `--flavor`/`--channel`
-choices and the `--<flavor>`/`--<channel>` shorthand flags are generated from it; the default
-channel is the first one listed.
+Everything you don't list keeps its default. You can also add new flavors and channels: the
+`--flavor`/`--channel` choices and the `--<flavor>`/`--<channel>` shorthand flags are generated
+from the combined result.
+
+Older versions read `~/.config/wowp/targets.yaml` instead, which replaced the defaults entirely.
+If you have one, move your changes to `config.toml` and delete it.
 
 ## Supported .pkgmeta Features
 

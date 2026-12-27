@@ -6,8 +6,6 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 
-import yaml
-
 from wowp.cache import ExternalsCache
 from wowp.console import print_error, status
 from wowp.deploy import build_and_deploy
@@ -126,8 +124,8 @@ def main() -> int:
     """Run the CLI and return the process exit code."""
     try:
         target_map = load_target_map()
-    except (OSError, ValueError, yaml.YAMLError) as e:
-        print_error(f"Failed to load targets config: {e}")
+    except (OSError, ValueError) as e:
+        print_error(f"Failed to load config: {e}")
         return 1
 
     args = parse_args(target_map)

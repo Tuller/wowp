@@ -9,7 +9,7 @@ description = "A fast World of Warcraft addon builder and deployer"
 requires-python = ">=3.11"
 dependencies = [
     "pyyaml>=6.0",
-    "watchdog>=4.0",
+    "watchfiles>=1.0",
 ]
 
 [project.scripts]

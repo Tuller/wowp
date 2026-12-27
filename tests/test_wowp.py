@@ -1,6 +1,7 @@
 """Tests for wowp addon builder."""
 
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -18,7 +19,8 @@ from wowp.pkgmeta import (
     _detect_vcs_type,
     parse_pkgmeta,
 )
-from wowp.targets import BUNDLED_TARGETS_FILE, get_target_dirs, load_target_map
+from wowp.targets import get_target_dirs, load_target_map
+from wowp.watch import watch_changes
 
 # --- Helpers ---
 
@@ -511,6 +513,93 @@ class TestIgnoreMatcher:
         assert len(matcher.rules) == 1
         assert matcher.is_ignored(tmp_path / "debug.log")
 
+    def test_matches_git(self, tmp_path):
+        """Compare against git check-ignore, including re-inclusion rules."""
+        patterns = [
+            "*.log",
+            "!keep.log",
+            "docs/",
+            "!docs/keep.md",
+            "/root.txt",
+            "a/**/z.lua",
+            "gen/**",
+            "!gen/keep.lua",
+            "art/*",
+            "!art/keep.tga",
+            "[!a-y]x.lua",
+            r"\#hash.lua",
+        ]
+        files = [
+            "x.log",
+            "keep.log",
+            "docs/keep.md",
+            "root.txt",
+            "sub/root.txt",
+            "a/z.lua",
+            "a/b/c/z.lua",
+            "gen/keep.lua",
+            "gen/other.lua",
+            "art/keep.tga",
+            "art/other.tga",
+            "zx.lua",
+            "bx.lua",
+            "#hash.lua",
+        ]
+        make_addon(tmp_path, dict.fromkeys(files, ""))
+        (tmp_path / ".gitignore").write_text("\n".join(patterns))
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        listed = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+
+        matcher = build_ignore_matcher(tmp_path, PkgMeta())
+        kept = {f for f in files if not matcher.is_ignored(tmp_path / f)}
+        assert kept == set(listed) - {".gitignore"}
+
+
+# --- Watch Mode ---
+
+
+class TestWatchChanges:
+    @pytest.fixture
+    def source(self, tmp_path):
+        return make_addon(tmp_path, {"MyAddon.lua": "x", "docs/guide.md": "x"})
+
+    @pytest.fixture
+    def changed(self, source):
+        """Return a function reporting whether a change arrives within a second."""
+        changes = watch_changes(source, IgnoreMatcher(["docs/"], source))
+        while next(changes):  # start watching, and drain events from setup
+            pass
+
+        def _changed():
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                if next(changes):
+                    return True
+            return False
+
+        yield _changed
+        changes.close()
+
+    def test_change_while_caller_is_busy_is_kept(self, source, changed):
+        (source / "MyAddon.lua").write_text("first")
+        assert changed()
+        # The caller is now building, and not consuming changes
+        (source / "MyAddon.lua").write_text("second")
+        time.sleep(0.3)
+        assert changed()
+        assert not changed()
+
+    def test_reads_and_ignored_files_do_not_count(self, source, changed):
+        (source / "MyAddon.lua").read_text()
+        (source / "docs" / "guide.md").write_text("y")
+        assert not changed()
+
 
 # --- AddonBuilder ---
 
@@ -671,8 +760,8 @@ move-folders:
 
 
 @pytest.fixture
-def target_map():
-    return load_target_map(BUNDLED_TARGETS_FILE)
+def target_map(tmp_path):
+    return load_target_map(tmp_path / "no-config.toml")
 
 
 class TestTargetDirs:
@@ -711,23 +800,47 @@ class TestTargetConfig:
         assert "forever" in target_map["classic"]["live"]
         assert "forever_ptr" in target_map["classic"]["ptr"]
 
-    def test_custom_config(self, tmp_path):
-        config = tmp_path / "targets.yaml"
-        config.write_text("classic:\n  live: [forever]\n")
-        (tmp_path / "_forever_" / "Interface" / "AddOns").mkdir(parents=True)
-        (tmp_path / "_classic_" / "Interface" / "AddOns").mkdir(parents=True)
+    def test_user_config_replaces_only_listed_channels(self, tmp_path, target_map):
+        config = tmp_path / "config.toml"
+        config.write_text(
+            '[targets.classic]\nlive = ["forever"]\nptr = []\n'
+            '[targets.custom]\nlive = ["mine"]\n'
+        )
+        assert load_target_map(config) == {
+            "mainline": target_map["mainline"],
+            "classic": target_map["classic"] | {"live": ["forever"], "ptr": []},
+            "custom": {"live": ["mine"]},
+        }
 
-        target_map = load_target_map(config)
-        assert target_map == {"classic": {"live": ["forever"]}}
+    def test_empty_config_uses_defaults(self, tmp_path, target_map):
+        config = tmp_path / "config.toml"
+        config.write_text("")
+        assert load_target_map(config) == target_map
 
-        result = get_target_dirs(tmp_path, ["classic"], ["live"], target_map)
-        assert result == [tmp_path / "_forever_" / "Interface" / "AddOns"]
-
-    def test_invalid_config(self, tmp_path):
-        config = tmp_path / "targets.yaml"
-        config.write_text("classic: [forever]\n")
-        with pytest.raises(ValueError):
+    @pytest.mark.parametrize(
+        ("content", "message"),
+        [
+            ('[targets]\nclassic = ["forever"]', "must be a list of names"),
+            ('[targets.classic]\nlive = "forever"', "must be a list of names"),
+            ("[targets.classic]\nlive = [1]", "must be a list of names"),
+            ('[classic]\nlive = ["forever"]', "unknown setting: classic"),
+            ("[targets", "config.toml: "),
+        ],
+    )
+    def test_invalid_config(self, tmp_path, content, message):
+        config = tmp_path / "config.toml"
+        config.write_text(content)
+        with pytest.raises(ValueError, match=message):
             load_target_map(config)
+
+    def test_legacy_yaml_config_rejected_until_migrated(self, tmp_path):
+        (tmp_path / "targets.yaml").write_text("classic:\n  live: [forever]\n")
+        config = tmp_path / "config.toml"
+        with pytest.raises(ValueError, match="no longer supported"):
+            load_target_map(config)
+
+        config.write_text('[targets.classic]\nlive = ["forever"]\n')
+        assert load_target_map(config)["classic"]["live"] == ["forever"]
 
 
 # --- Argument Parsing ---

@@ -1,76 +1,40 @@
 """Watch mode: rebuild when source files change."""
 
-import threading
-import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import yaml
-from watchdog.events import FileSystemEventHandler
-from watchdog.observers import Observer
+from watchfiles import Change, watch
 
 from wowp.console import print_error, status
 from wowp.deploy import build_and_deploy
 from wowp.ignore import IgnoreMatcher, build_ignore_matcher
 from wowp.pkgmeta import load_pkgmeta
 
+QUIET_PERIOD_MS = 200  # Rebuild once no changes have arrived for this long
+POLL_MS = 100
 
-class AddonChangeHandler(FileSystemEventHandler):
-    """Handles file system events and triggers rebuilds with debouncing."""
 
-    DEBOUNCE_SECONDS = 1.0
+def watch_changes(source_dir: Path, ignore_matcher: IgnoreMatcher) -> Iterator[bool]:
+    """
+    Yield regularly, with True when source files changed since the last yield.
 
-    def __init__(self, source_dir: Path, ignore_matcher: IgnoreMatcher):
-        super().__init__()
-        self.source_dir = source_dir
-        self.ignore_matcher = ignore_matcher
-        self.last_change_time: float | None = None
-        self.pending_rebuild = False
-        self._lock = threading.Lock()
+    Watching starts at the first next(), and changes made while the caller is busy
+    are kept for the following one.
+    """
 
-    def _should_ignore(self, path: str) -> bool:
-        """Check if path should be ignored."""
-        return self.ignore_matcher.is_ignored(Path(path))
+    def is_source(_change: Change, path_str: str) -> bool:
+        path = Path(path_str)
+        return not ignore_matcher.is_ignored(path, is_dir=path.is_dir())
 
-    def on_any_event(self, event):
-        """Handle any file system event."""
-        # Ignore directory events
-        if event.is_directory:
-            return
-
-        # Check if path should be ignored
-        if self._should_ignore(event.src_path):
-            return
-
-        # Also check dest_path for move events
-        dest_path = getattr(event, "dest_path", None)
-        if dest_path and self._should_ignore(dest_path):
-            return
-
-        with self._lock:
-            self.last_change_time = time.time()
-            self.pending_rebuild = True
-
-    def should_rebuild(self) -> bool:
-        """Check if enough time has passed since last change to trigger rebuild."""
-        with self._lock:
-            if not self.pending_rebuild:
-                return False
-
-            if self.last_change_time is None:
-                return False
-
-            elapsed = time.time() - self.last_change_time
-            if elapsed >= self.DEBOUNCE_SECONDS:
-                self.pending_rebuild = False
-                return True
-
-            return False
-
-    def reset(self):
-        """Reset the handler state after a rebuild."""
-        with self._lock:
-            self.pending_rebuild = False
-            self.last_change_time = None
+    for changes in watch(
+        source_dir,
+        watch_filter=is_source,
+        step=QUIET_PERIOD_MS,
+        rust_timeout=POLL_MS,
+        yield_on_timeout=True,
+    ):
+        yield bool(changes)
 
 
 def watch_and_build(
@@ -83,32 +47,22 @@ def watch_and_build(
         print_error(f"Failed to load .pkgmeta: {e}")
         return 1
 
-    # Initial build
-    if not build_and_deploy(source_dir, target_dirs, force_refresh):
-        print_error("Initial build failed. Watching for changes...")
-
-    # Set up file watcher
-    event_handler = AddonChangeHandler(source_dir, ignore_matcher)
-    observer = Observer()
-    observer.schedule(event_handler, str(source_dir), recursive=True)
-    observer.start()
-
-    status("Watching", "for changes... (Ctrl+C to stop)")
-
     try:
-        while True:
-            time.sleep(0.1)  # Check every 100ms
+        # Start watching before the initial build, so changes during it are seen
+        changes = watch_changes(source_dir, ignore_matcher)
+        next(changes)
 
-            if event_handler.should_rebuild():
+        if not build_and_deploy(source_dir, target_dirs, force_refresh):
+            print_error("Initial build failed. Watching for changes...")
+        status("Watching", "for changes... (Ctrl+C to stop)")
+
+        for changed in changes:
+            if changed:
                 print()
-                build_and_deploy(source_dir, target_dirs, force_refresh=False)
-                event_handler.reset()
+                build_and_deploy(source_dir, target_dirs)
                 status("Watching", "for changes... (Ctrl+C to stop)")
-
     except KeyboardInterrupt:
         print()
         status("Stopped", "")
-        observer.stop()
 
-    observer.join()
     return 0

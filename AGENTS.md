@@ -51,7 +51,7 @@ ruff format
 | Module | Responsibility |
 | --- | --- |
 | `cli.py` | Argument parsing, cache commands, `main()` |
-| `targets.py` | Load `targets.yaml`, resolve client directories |
+| `targets.py` | Load targets and user config, resolve client directories |
 | `watch.py` | Watch mode |
 | `deploy.py` | `build_and_deploy()`: build to a temp dir, copy into clients |
 | `builder.py` | `AddonBuilder`: assemble a package |
@@ -86,7 +86,8 @@ ruff format
 
 **IgnoreMatcher**
 - Gitignore-style pattern matcher for filtering files during build
-- Supports glob patterns: `*`, `**`, `?`, `[...]`, negation (`!`), directory-only (`/`)
+- Supports glob patterns: `*`, `**`, `?`, `[...]`, negation (`!`), directory-only (`/`), backslash escapes
+- Hand-written on purpose: in a fuzz comparison with git, pathspec 1.1.1 disagreed on some `**` and re-inclusion patterns where this did not
 - Always ignores hidden files (starting with `.`)
 - `build_ignore_matcher()` combines `.gitignore` patterns with the `.pkgmeta` ignore list
 - Files inside an ignored directory are ignored (as in git); the build walk prunes ignored directories
@@ -102,14 +103,13 @@ ruff format
 - Returns list of addon directories ready for deployment
 
 **Watch mode**
-- `AddonChangeHandler` uses watchdog library for file system monitoring
-- Implements 1-second debounce to avoid rapid rebuilds
+- `watch_changes()` wraps the watchfiles library, which debounces changes and keeps those made during a build
 - Respects ignore patterns to avoid triggering on cache/build files
 - Rebuilds automatically on changes, shows timestamp for each rebuild
 
 **Deployment**
 - Target directories mapped by flavor (mainline/classic) and channel (live/ptr/beta/alpha)
-- Mapping lives in `src/wowp/targets.yaml` (bundled), loaded by `load_target_map()`; a user file at `~/.config/wowp/targets.yaml` replaces it
+- Defaults live in `src/wowp/targets.toml` (bundled); `load_target_map()` overlays `[targets.<flavor>]` channels from `~/.config/wowp/config.toml`
 - `--flavor`/`--channel` choices and `--<flavor>`/`--<channel>` shorthand flags are derived from the loaded config (`--retail` aliases `mainline`)
 - WoW addon directories have format: `WOW_HOME/_<target>_/Interface/AddOns`
 - Example targets: `retail`, `ptr`, `classic`, `classic_era`, `anniversary`, `forever`, `classic_ptr`, etc.
@@ -131,7 +131,7 @@ Many WoW addon libraries are hosted on repos.wowace.com or repos.curseforge.com.
 - **WOW_HOME**: Must be set to WoW installation directory for deployment
 - Python 3.11+
 - Git and SVN executables in PATH (for external dependencies)
-- Dependencies: pyyaml>=6.0, watchdog>=4.0
+- Dependencies: pyyaml>=6.0, watchfiles>=1.0
 
 ## Testing wowp
 
