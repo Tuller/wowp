@@ -6,7 +6,7 @@ from pathlib import Path
 # Suffixes the game uses to pick a TOC file for a game type or family, plus
 # older ones. See https://warcraft.wiki.gg/wiki/TOC_format#Naming
 _GAME_SUFFIX = re.compile(
-    r"[-_](?:Mainline|Classic"
+    r"(?<=.)[-_](?:Mainline|Classic"
     r"|Standard|Forever|Camelot|Mists|Cata|Wrath|TBC|Vanilla"
     r"|Plunderstorm|WoWLabs|WoWHack"
     r"|BCC|WOTLKC?)$",

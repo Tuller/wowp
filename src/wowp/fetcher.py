@@ -10,8 +10,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote
 
-import yaml
-
 from wowp.cache import ExternalsCache
 from wowp.console import print_warning
 from wowp.ignore import packager_ignore
@@ -141,13 +139,7 @@ class ExternalFetcher:
         force_refresh: bool,
     ) -> None:
         """Fetch a group of externals from the same SVN base."""
-        # Check if all are cached
-        all_cached = all(
-            self.cache.get(ext) is not None and not force_refresh for ext in externals
-        )
-
-        if all_cached:
-            # Just copy from cache
+        if not force_refresh and all(self.cache.get(ext) for ext in externals):
             for ext in externals:
                 self._copy_from_cache(ext, staging_dir / ext.dest_path)
             return
@@ -159,9 +151,7 @@ class ExternalFetcher:
 
             # Copy each subdir and cache it
             for ext in externals:
-                parts = split_trunk_url(ext.url)
-                assert parts is not None
-                subdir = parts[1]
+                subdir = ext.url.removeprefix(base_url).strip("/")
                 src_path = base_path / subdir
                 if not src_path.exists():
                     raise RuntimeError(f"'{subdir}' not found in {base_url}")
@@ -189,13 +179,13 @@ class ExternalFetcher:
             temp_path = Path(temp_dir) / "fetch"
             temp_path.mkdir()
 
-            subdir = ""
             if external.vcs_type == VcsType.GIT:
                 self._fetch_git(external, temp_path)
+                pkgmeta_path, subdir = temp_path / ".pkgmeta", ""
             else:
-                subdir = self._fetch_svn(external, temp_path)
+                pkgmeta_path, subdir = self._fetch_svn(external, temp_path)
 
-            self._put_in_cache(external, temp_path, temp_path / ".pkgmeta", subdir)
+            self._put_in_cache(external, temp_path, pkgmeta_path, subdir)
             self._copy_from_cache(external, dest_dir)
 
     def _put_in_cache(
@@ -211,7 +201,7 @@ class ExternalFetcher:
         if pkgmeta_path.exists():
             try:
                 patterns = parse_ignore_list(pkgmeta_path)
-            except (ValueError, OSError, yaml.YAMLError):
+            except (ValueError, OSError):
                 print_warning(
                     f"Can't read the ignore list in {external.dest_path}'s .pkgmeta, "
                     f"so nothing is left out"
@@ -297,12 +287,13 @@ class ExternalFetcher:
         }
         return quote(max(revisions, key=revisions.get)) if revisions else None
 
-    def _fetch_svn(self, external: External, dest_dir: Path) -> str:
+    def _fetch_svn(self, external: External, dest_dir: Path) -> tuple[Path, str]:
         """
         Checkout SVN repository.
 
-        A subdirectory without a .pkgmeta gets the one from the top of its trunk, tag
-        or branch. Returns where dest_dir is relative to it, or "" if that's the top.
+        Returns the path of its .pkgmeta, which may not exist, and where dest_dir is
+        relative to that. A subdirectory without one uses the .pkgmeta from the top of
+        its trunk, tag or branch, which is saved next to dest_dir.
         """
         if external.commit:
             try:
@@ -340,8 +331,11 @@ class ExternalFetcher:
         subdir = (match["subdir"] or "").strip("/") if match else ""
         pkgmeta_path = dest_dir / ".pkgmeta"
         if not subdir or pkgmeta_path.exists():
-            return ""
+            return pkgmeta_path, ""
 
+        # Never write inside dest_dir, where the repository can have put a symlink
+        # that leads anywhere
+        pkgmeta_path = dest_dir.with_name(f"{dest_dir.name}.pkgmeta")
         top_url = url.rstrip("/").removesuffix(f"/{subdir}")
         cmd = ["svn", "cat", "--non-interactive"]
         if external.commit:
@@ -354,7 +348,7 @@ class ExternalFetcher:
                 raise
         else:
             pkgmeta_path.write_text(content, encoding="utf-8")
-        return unquote(subdir)
+        return pkgmeta_path, unquote(subdir)
 
     def _svn_checkout(
         self, url: str, dest_dir: Path, max_attempts: int, revision: str | None = None

@@ -5,8 +5,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-import yaml
-
 from wowp.builder import AddonBuilder
 from wowp.console import checkmark, print_error, status
 
@@ -43,12 +41,6 @@ def build_and_deploy(
             addon_dirs = builder.build()
             deploy_addons(addon_dirs, target_dirs)
         return True
-    except (
-        RuntimeError,
-        ValueError,
-        OSError,
-        yaml.YAMLError,
-        subprocess.CalledProcessError,
-    ) as e:
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as e:
         print_error(str(e))
         return False

@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -90,12 +90,31 @@ def _parse_vcs_type(dest_path: str, url: str, type_name: Any = None) -> VcsType:
         )
 
 
+def _is_outside(path: str) -> bool:
+    """Whether a path is absolute or has "..", with either kind of slash."""
+    windows_path = PureWindowsPath(path)  # Takes both kinds
+    return bool(windows_path.anchor) or ".." in windows_path.parts
+
+
+def _check_package_path(setting: str, path: str) -> str:
+    """
+    Require a path to be a folder inside the package.
+
+    Folders at these paths get replaced, so they must not lead anywhere else.
+    """
+    if _is_outside(path) or not PurePosixPath(path).parts:
+        raise ValueError(
+            f".pkgmeta: '{path}' in '{setting}' must be a folder inside the package"
+        )
+    return path
+
+
 def _parse_path(dest_path: str, value: Any) -> str | None:
     """Normalize an external's 'path', which must stay inside the repository."""
     if value is None:
         return None
     path = PurePosixPath(str(value).strip())
-    if path.is_absolute() or ".." in path.parts:
+    if _is_outside(str(path)):
         raise ValueError(
             f"External '{dest_path}': 'path' must be a folder inside the repository"
         )
@@ -126,14 +145,18 @@ def _parse_external(dest_path: str, value: Any) -> External:
             path = _parse_path(dest_path, f"{folder}/{path or ''}")
 
     # Convert to strings, since YAML parses e.g. 1.0 as a float
-    tag, branch, commit = (
-        None if value.get(key) is None else str(value[key])
+    refs = {
+        key: None if value.get(key) is None else str(value[key])
         for key in ("tag", "branch", "commit")
-    )
+    }
+
+    # Git and SVN would take these for options
+    for key, setting in {"url": url, **refs}.items():
+        if setting and setting.startswith("-"):
+            raise ValueError(f"External '{dest_path}': '{key}' cannot start with '-'")
 
     # Validate that only one version specifier is provided
-    version_specifiers = [tag, branch, commit]
-    if sum(1 for v in version_specifiers if v is not None) > 1:
+    if sum(ref is not None for ref in refs.values()) > 1:
         raise ValueError(
             f"External '{dest_path}': Cannot specify multiple of tag/branch/commit. "
             f"Only one version specifier should be provided."
@@ -143,15 +166,16 @@ def _parse_external(dest_path: str, value: Any) -> External:
         dest_path=dest_path,
         url=url,
         vcs_type=vcs_type,
-        tag=tag,
-        branch=branch,
-        commit=commit,
         path=path,
+        **refs,
     )
 
 
 def _read_yaml(pkgmeta_path: Path) -> dict[str, Any]:
-    data = yaml.safe_load(pkgmeta_path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(pkgmeta_path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as e:
+        raise ValueError(f".pkgmeta: {e}") from e
     if not isinstance(data, dict):
         raise ValueError(".pkgmeta: expected 'key: value' settings")
     return data
@@ -182,12 +206,18 @@ def parse_pkgmeta(pkgmeta_path: Path) -> PkgMeta:
         isinstance(name, str) for pair in move_folders.items() for name in pair
     ):
         raise ValueError(".pkgmeta: 'move-folders' must map folders to folder names")
+    for name in (*move_folders, *move_folders.values()):
+        _check_package_path("move-folders", name)
+
+    package_as = str(data.get("package-as") or "")
+    if package_as in (".", "..") or re.search(r"[\\/:]", package_as):
+        raise ValueError(".pkgmeta: 'package-as' must be a folder name, not a path")
 
     return PkgMeta(
-        package_as=str(data.get("package-as") or ""),
+        package_as=package_as,
         move_folders=move_folders,
         externals=[
-            _parse_external(str(dest_path), value)
+            _parse_external(_check_package_path("externals", str(dest_path)), value)
             for dest_path, value in externals.items()
         ],
         ignore=_parse_ignore(data),

@@ -73,6 +73,7 @@ ruff format
 - `_detect_vcs_type()` auto-detects Git vs SVN from URL patterns; other types (`zip`, `hg`) are rejected
 - A folder after the repository in a Git URL (`x.git/Folder`) is moved to `path`
 - `path` selects a folder of the external; `tag: latest` means the newest tag, or the unpinned version if there are none (as in the BigWigs packager)
+- Parsing rejects folders outside the package and refs/URLs starting with `-`, since a `.pkgmeta` may come from someone else and wowp replaces the folders it names
 
 **ExternalsCache**
 - Caches external dependencies at `~/.cache/wowp/externals/`

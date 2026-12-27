@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from wowp.pkgmeta import External
 
@@ -16,6 +17,14 @@ META_FILENAME = ".wowp_meta.json"
 
 # Increase when externals are cached differently, to replace existing entries
 CACHE_FORMAT = 2
+
+
+def _read_meta(meta_path: Path) -> dict[str, Any]:
+    """Read a cache entry's metadata, or return {} if it's missing or broken."""
+    try:
+        return json.loads(meta_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 class ExternalsCache:
@@ -30,14 +39,13 @@ class ExternalsCache:
         dest_name = Path(external.dest_path).name
 
         # Include version specifier in cache key to prevent collisions
-        # when same URL is used with different tags/branches/commits
+        # when same URL is used with different tags/branches/commits. Slashes are
+        # escaped, so that the key is always a single folder in the cache.
         version_spec = ""
-        if external.tag:
-            version_spec = f"_tag-{external.tag}"
-        elif external.branch:
-            version_spec = f"_branch-{external.branch}"
-        elif external.commit:
-            version_spec = f"_commit-{external.commit}"
+        for kind in ("tag", "branch", "commit"):
+            if ref := getattr(external, kind):
+                version_spec = f"_{kind}-{quote(ref, safe='')}"
+                break
 
         # Hashed, since it can contain slashes
         path_spec = ""
@@ -55,17 +63,10 @@ class ExternalsCache:
         """Return metadata file path for an external."""
         return self.get_cache_path(external) / META_FILENAME
 
-    def is_cached(self, external: External) -> bool:
-        """Check if external exists in cache."""
-        try:
-            meta = json.loads(self.get_meta_path(external).read_text())
-        except (OSError, json.JSONDecodeError):
-            return False
-        return meta.get("format") == CACHE_FORMAT
-
     def is_stale(self, external: External) -> bool:
-        """Check if cached external is stale and needs refresh."""
-        if not self.is_cached(external):
+        """Check if an external is missing from the cache or needs a refresh."""
+        meta = _read_meta(self.get_meta_path(external))
+        if meta.get("format") != CACHE_FORMAT:
             return True
 
         # Tagged or commit-pinned externals never go stale
@@ -73,18 +74,12 @@ class ExternalsCache:
             return False
 
         # Check age for trunk/branch/latest tag externals
-        try:
-            meta = json.loads(self.get_meta_path(external).read_text())
-            age_hours = (time.time() - meta.get("fetched_at", 0)) / 3600
-            return age_hours > CACHE_MAX_AGE_HOURS
-        except (OSError, json.JSONDecodeError):
-            return True
+        age_hours = (time.time() - meta.get("fetched_at", 0)) / 3600
+        return age_hours > CACHE_MAX_AGE_HOURS
 
     def get(self, external: External) -> Path | None:
         """Get path to cached external if valid, else None."""
-        if self.is_cached(external) and not self.is_stale(external):
-            return self.get_cache_path(external)
-        return None
+        return None if self.is_stale(external) else self.get_cache_path(external)
 
     def put(
         self,
@@ -139,20 +134,15 @@ class ExternalsCache:
             if not entry_dir.is_dir():
                 continue
 
-            meta_path = entry_dir / META_FILENAME
             entry_size = sum(
                 f.stat().st_size for f in entry_dir.rglob("*") if f.is_file()
             )
             total_size += entry_size
 
             entry_info = {"name": entry_dir.name, "size": entry_size}
-            if meta_path.exists():
-                try:
-                    meta = json.loads(meta_path.read_text())
-                    entry_info["url"] = meta.get("url", "unknown")
-                    entry_info["fetched_at"] = meta.get("fetched_at", 0)
-                except (OSError, json.JSONDecodeError):
-                    pass
+            if meta := _read_meta(entry_dir / META_FILENAME):
+                entry_info["url"] = meta.get("url", "unknown")
+                entry_info["fetched_at"] = meta.get("fetched_at", 0)
 
             entries.append(entry_info)
 

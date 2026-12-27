@@ -180,6 +180,34 @@ externals:
         with pytest.raises(ValueError, match="inside the repository"):
             parse_pkgmeta(path)
 
+    @pytest.mark.parametrize(
+        "path", ["../X", "Libs/../../X", "/X", ".", "", "..\\\\X", "C:/X", "\\\\X"]
+    )
+    def test_paths_outside_package_rejected(self, tmp_path, path):
+        for content in (
+            f'externals: {{"{path}": "https://example.com/x"}}',
+            f'move-folders: {{"{path}": "X"}}',
+            f'move-folders: {{"X": "{path}"}}',
+        ):
+            pkgmeta = write_pkgmeta(tmp_path, content)
+            with pytest.raises(ValueError, match="inside the package"):
+                parse_pkgmeta(pkgmeta)
+
+    @pytest.mark.parametrize("name", ["..", ".", "../X", "/X", "A/B", "A\\B", "C:X"])
+    def test_package_as_path_rejected(self, tmp_path, name):
+        pkgmeta = write_pkgmeta(tmp_path, f"package-as: '{name}'")
+        with pytest.raises(ValueError, match="must be a folder name"):
+            parse_pkgmeta(pkgmeta)
+
+    @pytest.mark.parametrize("key", ["url", "tag", "branch", "commit"])
+    def test_option_like_values_rejected(self, tmp_path, key):
+        external = {"url": "https://example.com/x"} | {key: "--upload-pack=x"}
+        pkgmeta = write_pkgmeta(
+            tmp_path, json.dumps({"externals": {"Libs/X": external}})
+        )
+        with pytest.raises(ValueError, match=f"'{key}' cannot start with '-'"):
+            parse_pkgmeta(pkgmeta)
+
     def test_multiple_version_specifiers_rejected(self, tmp_path):
         write_pkgmeta(
             tmp_path,
@@ -618,8 +646,8 @@ class TestFetchSvn:
         self.add(tmp_path, f"{url}/trunk/Lib/a.lua")
         return url
 
-    def add(self, tmp_path, url):
-        (tmp_path / "file").write_text("x")
+    def add(self, tmp_path, url, content="x"):
+        (tmp_path / "file").write_text(content)
         run("svn", "import", "-qm", "x", str(tmp_path / "file"), url)
 
     def test_latest_tag(self, tmp_path, url, fetch):
@@ -640,10 +668,7 @@ class TestFetchSvn:
         assert fetch(f"{url}/trunk", VcsType.SVN, tag="latest") == {"Lib/a.lua"}
 
     def test_subdirectory_uses_top_level_pkgmeta(self, tmp_path, url, fetch):
-        (tmp_path / "file").write_text("ignore: [Lib/tests]")
-        run(
-            "svn", "import", "-qm", "x", str(tmp_path / "file"), f"{url}/trunk/.pkgmeta"
-        )
+        self.add(tmp_path, f"{url}/trunk/.pkgmeta", "ignore: [Lib/tests]")
         run("svn", "mkdir", "-qm", "x", f"{url}/trunk/Lib/tests")
         self.add(tmp_path, f"{url}/trunk/Lib/tests/t.lua")
         assert fetch(f"{url}/trunk/Lib", VcsType.SVN) == {"a.lua"}
@@ -655,6 +680,19 @@ class TestFetchSvn:
         ]
         fetcher.fetch_batch(batch, tmp_path / "shared")
         assert [p.name for p in (tmp_path / "shared/Two").iterdir()] == ["a.lua"]
+
+    def test_pkgmeta_symlink_is_not_written_through(self, tmp_path, url, fetch):
+        """A repository must not be able to create files outside its checkout."""
+        self.add(tmp_path, f"{url}/trunk/.pkgmeta", "ignore: [Lib/b.lua]")
+        self.add(tmp_path, f"{url}/trunk/Lib/b.lua")
+        target, checkout = tmp_path / "planted", tmp_path / "checkout"
+        run("svn", "checkout", "-q", f"{url}/trunk/Lib", str(checkout))
+        (checkout / ".pkgmeta").symlink_to(target)
+        run("svn", "add", "-q", ".pkgmeta", cwd=checkout)
+        run("svn", "commit", "-qm", "x", cwd=checkout)
+
+        assert fetch(f"{url}/trunk/Lib", VcsType.SVN) == {"a.lua"}
+        assert not target.exists()
 
     def test_path_in_shared_checkout(self, tmp_path, url):
         fetcher = ExternalFetcher(ExternalsCache(cache_dir=tmp_path / "cache"))
@@ -686,6 +724,14 @@ class TestCacheKeys:
             "Libs/X", "https://example.com/lib", VcsType.GIT, branch="v1"
         )
         assert cache.get_cache_key(ext_tag) != cache.get_cache_key(ext_branch)
+
+    @pytest.mark.parametrize("key", ["tag", "branch", "commit"])
+    def test_entry_is_always_directly_in_cache_dir(self, tmp_path, key):
+        cache = ExternalsCache(cache_dir=tmp_path)
+        for ref in ("release/1.0", "x/../../../y"):
+            ext = External("X", "https://example.com/x", VcsType.GIT, **{key: ref})
+            path = cache.get_cache_path(ext)
+            assert path.resolve().parent == tmp_path.resolve()
 
     def test_different_paths_different_keys(self):
         cache = ExternalsCache()
@@ -983,6 +1029,7 @@ class TestTocNames:
             ("checkout", ["MyAddon"], "MyAddon"),
             ("checkout", ["MyAddon_Mainline", "MyAddon-Classic"], "MyAddon"),
             ("checkout", ["MyAddon_Options"], "MyAddon_Options"),
+            ("checkout", ["_Classic"], "_Classic"),
             ("MyAddon_Classic", ["MyAddon_Classic"], "MyAddon_Classic"),
             ("MyAddon_Classic", ["MyAddon", "MyAddon_Classic"], "MyAddon"),
             ("MyAddon", ["MyAddon", "Other"], "MyAddon"),

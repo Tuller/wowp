@@ -3,7 +3,6 @@
 from collections.abc import Iterator
 from pathlib import Path
 
-import yaml
 from watchfiles import Change, watch
 
 from wowp.console import print_error, status
@@ -43,7 +42,7 @@ def watch_changes(source_dir: Path, ignore_matcher: IgnoreMatcher) -> Iterator[b
                 ignore_matcher = build_ignore_matcher(
                     source_dir, load_pkgmeta(source_dir)
                 )
-            except (ValueError, OSError, yaml.YAMLError):
+            except (ValueError, OSError):
                 pass  # Keep the old rules; the rebuild reports the error
         yield bool(changes)
 
@@ -54,7 +53,7 @@ def watch_and_build(
     """Watch for changes and rebuild automatically."""
     try:
         ignore_matcher = build_ignore_matcher(source_dir, load_pkgmeta(source_dir))
-    except (ValueError, OSError, yaml.YAMLError) as e:
+    except (ValueError, OSError) as e:
         print_error(f"Failed to load .pkgmeta: {e}")
         return 1
 
