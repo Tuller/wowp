@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pytest
 
 from wowp.builder import AddonBuilder
 from wowp.cache import ExternalsCache
-from wowp.cli import parse_args
+from wowp.cli import main, parse_args
 from wowp.fetcher import ExternalFetcher, build_svn_url, split_trunk_url
 from wowp.ignore import IgnoreMatcher, build_ignore_matcher
 from wowp.pkgmeta import (
@@ -364,6 +365,64 @@ class TestSvnUrlBuilding:
         monkeypatch.setattr(fetcher, "_run_with_retry", fake_checkout)
         with pytest.raises(RuntimeError, match="'Typo' not found"):
             fetcher.fetch_batch(batch, tmp_path / "staging")
+
+
+class TestRunWithRetry:
+    @pytest.fixture
+    def sleeps(self, monkeypatch):
+        sleeps = []
+        monkeypatch.setattr("wowp.fetcher.time.sleep", sleeps.append)
+        return sleeps
+
+    @pytest.fixture
+    def fetcher(self, tmp_path):
+        return ExternalFetcher(ExternalsCache(cache_dir=tmp_path / "cache"))
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "fatal: repository 'https://example.com/x/' not found",
+            "fatal: Remote branch nope not found in upstream origin",
+            (
+                "fatal: could not read Username for 'https://github.com': "
+                "terminal prompts disabled"
+            ),
+            (
+                "svn: E170013: Unable to connect to a repository at URL 'x'\n"
+                "svn: E160013: '/x/trunk' path not found"
+            ),
+            "svn: E160006: No such revision 999",
+        ],
+    )
+    def test_permanent_errors_fail_at_once(self, fetcher, sleeps, message):
+        cmd = [sys.executable, "-c", "import sys; sys.exit(sys.argv[1])", message]
+        with pytest.raises(RuntimeError) as e:
+            fetcher._run_with_retry(cmd, "fetch x")
+        assert str(e.value) == f"Failed to fetch x: {message}"
+        assert sleeps == []
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "fatal: unable to access 'x': Could not resolve host: example.com",
+            (
+                "svn: E170013: Unable to connect to a repository at URL 'x'\n"
+                "svn: E670002: Name or service not known"
+            ),
+        ],
+    )
+    def test_network_errors_are_retried(self, fetcher, sleeps, capsys, message):
+        cmd = [sys.executable, "-c", "import sys; sys.exit(sys.argv[1])", message]
+        with pytest.raises(RuntimeError, match="after 3 attempts"):
+            fetcher._run_with_retry(cmd, "fetch x", max_attempts=3)
+        assert sleeps == [1, 2]
+        assert "retrying in 2s" in capsys.readouterr().out
+
+    def test_missing_git_repo_fails_at_once(self, fetcher, sleeps, tmp_path):
+        url = f"file://{tmp_path / 'missing'}"
+        with pytest.raises(RuntimeError, match="git clone"):
+            fetcher.fetch(External("Libs/X", url, VcsType.GIT), tmp_path / "out")
+        assert sleeps == []
 
 
 # --- Cache Key Generation ---
@@ -926,3 +985,30 @@ class TestParseArgs:
         args = parse("--retail", "--mainline", "--ptr", "--beta")
         assert args.flavor == ["mainline"]
         assert args.channel == ["ptr", "beta"]
+
+
+# --- Main ---
+
+
+class TestMain:
+    @pytest.mark.parametrize(
+        ("filename", "exit_code"),
+        [("MyAddon.toc", 0), (".pkgmeta", 0), ("notes.txt", 1)],
+    )
+    def test_requires_addon_dir(
+        self, tmp_path, monkeypatch, capsys, filename, exit_code
+    ):
+        source = make_addon(tmp_path / "MyAddon", {filename: ""})
+        addons = tmp_path / "wow" / "_retail_" / "Interface" / "AddOns"
+        addons.mkdir(parents=True)
+        monkeypatch.chdir(source)
+        monkeypatch.setenv("WOW_HOME", str(tmp_path / "wow"))
+        monkeypatch.setattr("sys.argv", ["wowp"])
+        monkeypatch.setattr(
+            "wowp.cli.load_target_map", lambda: {"mainline": {"live": ["retail"]}}
+        )
+
+        assert main() == exit_code
+        assert (addons / "MyAddon").exists() == (exit_code == 0)
+        if exit_code:
+            assert "No .pkgmeta or .toc" in capsys.readouterr().err

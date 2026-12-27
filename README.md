@@ -36,13 +36,14 @@ See [AGENTS.md](AGENTS.md) for the module layout and design notes.
 ## Requirements
 
 - Python 3.11+
-- Git (for Git externals)
+- Git (for Git externals; private repositories need SSH or a credential helper, since
+  wowp won't prompt for a login)
 - SVN (for SVN externals)
 - `WOW_HOME` environment variable set to your WoW installation directory
 
 ## Usage
 
-Run from your addon's directory (where `.pkgmeta` is located):
+Run from your addon's directory, which must contain a `.pkgmeta` or `.toc` file:
 
 ```bash
 # Build and deploy to all flavors (retail + classic), live channel

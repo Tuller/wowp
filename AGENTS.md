@@ -81,7 +81,7 @@ ruff format
 - Fetches dependencies from Git and SVN with retry logic
 - **Key optimization**: `group_externals()` batches unpinned SVN trunk externals by base URL to fetch the parent repo once; `fetch_batch()` fetches each batch
 - Uses shallow clones for Git when possible
-- Implements exponential backoff retry for network failures
+- Retries failures with exponential backoff, except those matching `_PERMANENT_ERROR` (wrong URL/ref, denied access)
 - Removes `.git` and `.svn` directories after checkout to save space
 
 **IgnoreMatcher**

@@ -1,5 +1,6 @@
 """Fetching externals from Git and SVN."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -9,6 +10,17 @@ from pathlib import Path
 
 from wowp.cache import META_FILENAME, ExternalsCache
 from wowp.pkgmeta import External, VcsType
+
+# Errors that retrying won't fix: a wrong URL, ref or revision, or denied access
+_PERMANENT_ERROR = re.compile(
+    r"repository .* not found"
+    r"|Remote branch .* not found"
+    r"|does not appear to be a git repository"
+    r"|could not read Username"  # GitHub's response to a missing repository
+    r"|Authentication failed"
+    r"|did not match any"  # git checkout of an unknown commit
+    r"|E(?:160006|160013|170000|170001|180001|215004):"  # SVN equivalents
+)
 
 # Splits an SVN URL around its trunk, tags/NAME, or branches/NAME component
 _SVN_MARKER = re.compile(
@@ -198,10 +210,10 @@ class ExternalFetcher:
         # Full clone has the whole history, so a (possibly abbreviated) commit
         # can be checked out directly
         if external.commit:
-            subprocess.run(
+            self._run_with_retry(
                 ["git", "-C", str(dest_dir), "checkout", "-q", external.commit],
-                check=True,
-                capture_output=True,
+                f"git checkout {external.commit} from {external.url}",
+                max_attempts=1,
             )
 
         # Clean up .git directory to save space
@@ -263,21 +275,33 @@ class ExternalFetcher:
         max_attempts: int = 5,
         cleanup_dir: Path | None = None,
     ) -> None:
-        """Run command with retry logic. Optionally cleans up directory before retry."""
-        last_error = None
-        for attempt in range(max_attempts):
-            try:
-                subprocess.run(cmd, check=True, capture_output=True, text=True)
-                return
-            except subprocess.CalledProcessError as e:
-                last_error = e
-                if attempt < max_attempts - 1:
-                    # Clean up directory before retry to prevent SVN locked state
-                    if cleanup_dir and cleanup_dir.exists():
-                        shutil.rmtree(cleanup_dir, ignore_errors=True)
-                        cleanup_dir.mkdir(parents=True, exist_ok=True)
-                    time.sleep(2**attempt)  # Exponential backoff: 1, 2, 4, 8 seconds
+        """
+        Run a command, retrying failures that may be temporary.
 
-        raise RuntimeError(
-            f"Failed to {description} after {max_attempts} attempts: {last_error.stderr if last_error else 'unknown error'}"
-        )
+        cleanup_dir is emptied before each retry, to prevent an SVN locked state.
+        """
+        env = os.environ | {
+            "GIT_TERMINAL_PROMPT": "0",  # Fail instead of asking for a login
+            "LANGUAGE": "en",  # _PERMANENT_ERROR matches English messages
+        }
+        for attempt in range(1, max_attempts + 1):
+            result = subprocess.run(
+                cmd, check=False, capture_output=True, text=True, env=env
+            )
+            if result.returncode == 0:
+                return
+
+            message = result.stderr.strip() or f"exit code {result.returncode}"
+            if _PERMANENT_ERROR.search(message):
+                raise RuntimeError(f"Failed to {description}: {message}")
+
+            if attempt < max_attempts:
+                if cleanup_dir and cleanup_dir.exists():
+                    shutil.rmtree(cleanup_dir, ignore_errors=True)
+                    cleanup_dir.mkdir(parents=True, exist_ok=True)
+                delay = 2 ** (attempt - 1)  # Exponential backoff: 1, 2, 4, 8 seconds
+                print(f"(failed, retrying in {delay}s)", end=" ", flush=True)
+                time.sleep(delay)
+
+        attempts = f" after {max_attempts} attempts" if max_attempts > 1 else ""
+        raise RuntimeError(f"Failed to {description}{attempts}: {message}")

@@ -120,6 +120,10 @@ def print_cache_info(cache: ExternalsCache) -> None:
             print(f"    {url}")
 
 
+def is_addon_dir(path: Path) -> bool:
+    return (path / ".pkgmeta").exists() or any(path.glob("*.toc"))
+
+
 def main() -> int:
     """Run the CLI and return the process exit code."""
     try:
@@ -140,6 +144,14 @@ def main() -> int:
     if args.cache_info:
         print_cache_info(cache)
         return 0
+
+    source_dir = Path.cwd()
+    if not is_addon_dir(source_dir):
+        print_error(
+            f"No .pkgmeta or .toc file found in {source_dir}. "
+            f"Run wowp from your addon's directory."
+        )
+        return 1
 
     # Validate WOW_HOME environment
     wow_home_str = os.environ.get("WOW_HOME")
@@ -163,10 +175,10 @@ def main() -> int:
 
     # Watch mode
     if args.watch:
-        return watch_and_build(Path.cwd(), target_dirs, args.refresh_externals)
+        return watch_and_build(source_dir, target_dirs, args.refresh_externals)
 
     # Single build mode
-    if build_and_deploy(Path.cwd(), target_dirs, args.refresh_externals):
+    if build_and_deploy(source_dir, target_dirs, args.refresh_externals):
         return 0
     return 1
 
