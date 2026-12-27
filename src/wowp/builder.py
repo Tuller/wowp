@@ -43,7 +43,6 @@ class AddonBuilder:
         self.output_dir = output_dir
         self.force_refresh = force_refresh
         self.cache = ExternalsCache()
-        self.fetcher = ExternalFetcher(self.cache)
 
     def build(self) -> list[Path]:
         """Build addon and return list of output directories."""
@@ -88,14 +87,15 @@ class AddonBuilder:
         """Fetch all external dependencies."""
         status("Fetching", f"{len(pkgmeta.externals)} externals", flush=True)
 
-        for batch in self.fetcher.group_externals(pkgmeta.externals):
+        fetcher = ExternalFetcher(self.cache, pkgmeta.ignore)
+        for batch in fetcher.group_externals(pkgmeta.externals):
             names = ", ".join(Path(e.dest_path).name for e in batch[:3])
             if len(batch) > 3:
                 names += f", ... ({len(batch)} total)"
             print(f"{'':>13}{names}", end=" ", flush=True)
 
             try:
-                self.fetcher.fetch_batch(batch, staging_dir, self.force_refresh)
+                fetcher.fetch_batch(batch, staging_dir, self.force_refresh)
                 print(checkmark())
             except Exception as e:
                 print(error("✗"))

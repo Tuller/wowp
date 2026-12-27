@@ -46,9 +46,26 @@ class PkgMeta:
     ignore: list[str] = field(default_factory=list)
 
 
+# Git URLs that can be followed by a folder within the repository
+_GIT_URL_WITH_FOLDER = re.compile(
+    r"(?P<repo>.+?\.git"
+    r"|https://github\.com/[^/]+/[^/]+"
+    r"|https://repos\.(?:curseforge|wowace)\.com/wow/[^/]+)"
+    r"/(?P<folder>.+)"
+)
+
+
+def _split_git_url(url: str) -> tuple[str, str]:
+    """Split a Git URL into the repository and the folder after it, if any."""
+    match = _GIT_URL_WITH_FOLDER.fullmatch(url)
+    if not match or url.endswith(".git"):
+        return url, ""
+    return match["repo"], match["folder"]
+
+
 def _detect_vcs_type(url: str) -> VcsType:
     """Determine if URL is Git or SVN based on patterns."""
-    if url.endswith(".git"):
+    if re.search(r"\.git(/|$)", url):
         return VcsType.GIT
     if "github.com" in url or "gitlab.com" in url:
         return VcsType.GIT
@@ -88,9 +105,7 @@ def _parse_path(dest_path: str, value: Any) -> str | None:
 def _parse_external(dest_path: str, value: Any) -> External:
     """Parse an external entry (simple string URL or expanded dict)."""
     if isinstance(value, str):
-        return External(
-            dest_path=dest_path, url=value, vcs_type=_parse_vcs_type(dest_path, value)
-        )
+        value = {"url": value}
 
     if not isinstance(value, dict):
         raise ValueError(f"External '{dest_path}': expected a URL or a mapping")
@@ -103,6 +118,12 @@ def _parse_external(dest_path: str, value: Any) -> External:
         )
 
     vcs_type = _parse_vcs_type(dest_path, url, value.get("type"))
+
+    path = _parse_path(dest_path, value.get("path"))
+    if vcs_type == VcsType.GIT:
+        url, folder = _split_git_url(url)
+        if folder:
+            path = _parse_path(dest_path, f"{folder}/{path or ''}")
 
     # Convert to strings, since YAML parses e.g. 1.0 as a float
     tag, branch, commit = (
@@ -125,15 +146,32 @@ def _parse_external(dest_path: str, value: Any) -> External:
         tag=tag,
         branch=branch,
         commit=commit,
-        path=_parse_path(dest_path, value.get("path")),
+        path=path,
     )
+
+
+def _read_yaml(pkgmeta_path: Path) -> dict[str, Any]:
+    data = yaml.safe_load(pkgmeta_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ValueError(".pkgmeta: expected 'key: value' settings")
+    return data
+
+
+def _parse_ignore(data: dict[str, Any]) -> list[str]:
+    ignore = data.get("ignore") or []
+    if not isinstance(ignore, list) or not all(isinstance(p, str) for p in ignore):
+        raise ValueError(".pkgmeta: 'ignore' must be a list of patterns")
+    return ignore
+
+
+def parse_ignore_list(pkgmeta_path: Path) -> list[str]:
+    """Parse only the ignore list, whether or not the rest is supported."""
+    return _parse_ignore(_read_yaml(pkgmeta_path))
 
 
 def parse_pkgmeta(pkgmeta_path: Path) -> PkgMeta:
     """Parse a .pkgmeta YAML file and return structured data."""
-    data = yaml.safe_load(pkgmeta_path.read_text(encoding="utf-8")) or {}
-    if not isinstance(data, dict):
-        raise ValueError(".pkgmeta: expected 'key: value' settings")
+    data = _read_yaml(pkgmeta_path)
 
     externals = data.get("externals") or {}
     if not isinstance(externals, dict):
@@ -145,10 +183,6 @@ def parse_pkgmeta(pkgmeta_path: Path) -> PkgMeta:
     ):
         raise ValueError(".pkgmeta: 'move-folders' must map folders to folder names")
 
-    ignore = data.get("ignore") or []
-    if not isinstance(ignore, list) or not all(isinstance(p, str) for p in ignore):
-        raise ValueError(".pkgmeta: 'ignore' must be a list of patterns")
-
     return PkgMeta(
         package_as=str(data.get("package-as") or ""),
         move_folders=move_folders,
@@ -156,7 +190,7 @@ def parse_pkgmeta(pkgmeta_path: Path) -> PkgMeta:
             _parse_external(str(dest_path), value)
             for dest_path, value in externals.items()
         ],
-        ignore=ignore,
+        ignore=_parse_ignore(data),
     )
 
 

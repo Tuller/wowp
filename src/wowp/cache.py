@@ -4,6 +4,7 @@ import hashlib
 import json
 import shutil
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,9 @@ from wowp.pkgmeta import External
 EXTERNALS_CACHE_DIR = Path.home() / ".cache" / "wowp" / "externals"
 CACHE_MAX_AGE_HOURS = 24
 META_FILENAME = ".wowp_meta.json"
+
+# Increase when externals are cached differently, to replace existing entries
+CACHE_FORMAT = 2
 
 
 class ExternalsCache:
@@ -53,9 +57,11 @@ class ExternalsCache:
 
     def is_cached(self, external: External) -> bool:
         """Check if external exists in cache."""
-        cache_path = self.get_cache_path(external)
-        meta_path = self.get_meta_path(external)
-        return cache_path.exists() and meta_path.exists()
+        try:
+            meta = json.loads(self.get_meta_path(external).read_text())
+        except (OSError, json.JSONDecodeError):
+            return False
+        return meta.get("format") == CACHE_FORMAT
 
     def is_stale(self, external: External) -> bool:
         """Check if cached external is stale and needs refresh."""
@@ -80,8 +86,17 @@ class ExternalsCache:
             return self.get_cache_path(external)
         return None
 
-    def put(self, external: External, source_path: Path) -> Path:
-        """Copy fetched external to cache, return cache path."""
+    def put(
+        self,
+        external: External,
+        source_path: Path,
+        ignore: Callable[[str, list[str]], set[str]] | None = None,
+    ) -> Path:
+        """
+        Copy fetched external to cache, return cache path.
+
+        ignore is passed to shutil.copytree, to leave out files.
+        """
         cache_path = self.get_cache_path(external)
 
         # Remove old cache if exists
@@ -89,10 +104,11 @@ class ExternalsCache:
             shutil.rmtree(cache_path)
 
         # Copy to cache
-        shutil.copytree(source_path, cache_path)
+        shutil.copytree(source_path, cache_path, ignore=ignore)
 
         # Write metadata
         meta = {
+            "format": CACHE_FORMAT,
             "url": external.url,
             "fetched_at": time.time(),
             "tag": external.tag,

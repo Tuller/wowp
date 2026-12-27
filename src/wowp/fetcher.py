@@ -7,11 +7,15 @@ import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from pathlib import Path
-from urllib.parse import quote
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, unquote
 
-from wowp.cache import META_FILENAME, ExternalsCache
-from wowp.pkgmeta import LATEST_TAG, External, VcsType
+import yaml
+
+from wowp.cache import ExternalsCache
+from wowp.console import print_warning
+from wowp.ignore import packager_ignore
+from wowp.pkgmeta import LATEST_TAG, External, VcsType, parse_ignore_list
 
 # Errors that retrying won't fix: a wrong URL, ref or revision, or denied access
 _PERMANENT_ERROR = re.compile(
@@ -22,7 +26,7 @@ _PERMANENT_ERROR = re.compile(
     r"|Authentication failed"
     r"|did not match any"  # git checkout of an unknown commit
     r"|E(?:160006|160013|170000|170001|180001|215004):"  # SVN equivalents
-    r"|W160013:"  # svn list of a missing path
+    r"|W160013:"  # svn list or cat of a missing path
 )
 
 _SVN_PATH_NOT_FOUND = re.compile(r"[EW]160013:|E170000:")
@@ -37,11 +41,11 @@ def build_svn_url(url: str, tag: str | None = None, branch: str | None = None) -
     """
     Point an SVN URL at a tag or branch, keeping any subdirectory.
 
-    build_svn_url("https://repos.com/lib/trunk/Sub", tag="1.0")
-    -> "https://repos.com/lib/tags/1.0/Sub"
+    build_svn_url("https://example.com/lib/trunk/Sub", tag="1.0")
+    -> "https://example.com/lib/tags/1.0/Sub"
 
-    build_svn_url("https://repos.com/lib", branch="dev")
-    -> "https://repos.com/lib/branches/dev"
+    build_svn_url("https://example.com/lib", branch="dev")
+    -> "https://example.com/lib/branches/dev"
     """
     if tag:
         marker = f"tags/{tag}"
@@ -62,8 +66,8 @@ def split_trunk_url(url: str) -> tuple[str, str] | None:
     """
     Split an SVN trunk URL into (trunk URL, subdirectory), or None if not trunk.
 
-    split_trunk_url("https://repos.com/lib/trunk/Sub")
-    -> ("https://repos.com/lib/trunk", "Sub")
+    split_trunk_url("https://example.com/lib/trunk/Sub")
+    -> ("https://example.com/lib/trunk", "Sub")
     """
     match = re.match(r"(.*?/trunk)(?:/(.*))?$", url)
     return (match[1], match[2] or "") if match else None
@@ -91,8 +95,10 @@ def _select_path(root: Path, external: External) -> Path:
 class ExternalFetcher:
     """Fetches external dependencies from Git and SVN."""
 
-    def __init__(self, cache: ExternalsCache):
+    def __init__(self, cache: ExternalsCache, ignore: list[str] | None = None):
+        """ignore is the addon's ignore list, which covers its externals too."""
         self.cache = cache
+        self.ignore = ignore or []
 
     def group_externals(self, externals: list[External]) -> list[list[External]]:
         """
@@ -143,8 +149,7 @@ class ExternalFetcher:
         if all_cached:
             # Just copy from cache
             for ext in externals:
-                dest_path = staging_dir / ext.dest_path
-                self._copy_from_cache(self.cache.get_cache_path(ext), dest_path)
+                self._copy_from_cache(ext, staging_dir / ext.dest_path)
             return
 
         # Fetch the base repo once
@@ -161,49 +166,73 @@ class ExternalFetcher:
                 if not src_path.exists():
                     raise RuntimeError(f"'{subdir}' not found in {base_url}")
 
-                # Cache this external
-                self.cache.put(ext, _select_path(src_path, ext))
-                # Copy to destination
-                dest_path = staging_dir / ext.dest_path
-                self._copy_from_cache(self.cache.get_cache_path(ext), dest_path)
+                # A subdirectory's own .pkgmeta comes before the one in trunk
+                if (src_path / ".pkgmeta").exists():
+                    self._put_in_cache(ext, src_path, src_path / ".pkgmeta")
+                else:
+                    self._put_in_cache(
+                        ext, src_path, base_path / ".pkgmeta", unquote(subdir)
+                    )
+                self._copy_from_cache(ext, staging_dir / ext.dest_path)
 
     def fetch(
         self, external: External, dest_dir: Path, force_refresh: bool = False
     ) -> None:
         """Fetch external to destination, using cache if available."""
         # Check cache first
-        if not force_refresh:
-            cached_path = self.cache.get(external)
-            if cached_path:
-                self._copy_from_cache(cached_path, dest_dir)
-                return
+        if not force_refresh and self.cache.get(external):
+            self._copy_from_cache(external, dest_dir)
+            return
 
         # Fetch to temp directory, then cache
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir) / "fetch"
             temp_path.mkdir()
 
+            subdir = ""
             if external.vcs_type == VcsType.GIT:
                 self._fetch_git(external, temp_path)
             else:
-                self._fetch_svn(external, temp_path)
+                subdir = self._fetch_svn(external, temp_path)
 
-            # Cache the fetched content
-            self.cache.put(external, _select_path(temp_path, external))
+            self._put_in_cache(external, temp_path, temp_path / ".pkgmeta", subdir)
+            self._copy_from_cache(external, dest_dir)
 
-            # Copy to destination
-            self._copy_from_cache(self.cache.get_cache_path(external), dest_dir)
+    def _put_in_cache(
+        self, external: External, checkout: Path, pkgmeta_path: Path, subdir: str = ""
+    ) -> None:
+        """
+        Cache the used part of a checkout, without what its own .pkgmeta ignores.
 
-    def _copy_from_cache(self, cache_path: Path, dest_dir: Path) -> None:
-        """Copy cached external to destination."""
+        subdir is where the checkout is, relative to the .pkgmeta.
+        """
+        source = _select_path(checkout, external)
+        patterns = []
+        if pkgmeta_path.exists():
+            try:
+                patterns = parse_ignore_list(pkgmeta_path)
+            except (ValueError, OSError, yaml.YAMLError):
+                print_warning(
+                    f"Can't read the ignore list in {external.dest_path}'s .pkgmeta, "
+                    f"so nothing is left out"
+                )
+
+        # As in the packager, patterns must name the folder in use to apply to it
+        prefix = PurePosixPath(subdir, external.path or "").as_posix()
+        if prefix != ".":
+            patterns = [p for p in patterns if p.startswith(f"{prefix}/")]
+        self.cache.put(external, source, packager_ignore(patterns, source, prefix))
+
+    def _copy_from_cache(self, external: External, dest_dir: Path) -> None:
+        """Copy cached external to destination, without what the addon ignores."""
+        cache_path = self.cache.get_cache_path(external)
         dest_dir.parent.mkdir(parents=True, exist_ok=True)
         if dest_dir.exists():
             shutil.rmtree(dest_dir)
 
-        # Copy all files except our metadata
-        shutil.copytree(
-            cache_path, dest_dir, ignore=shutil.ignore_patterns(META_FILENAME)
-        )
+        # Our metadata is left out as well, since it's hidden
+        ignore = packager_ignore(self.ignore, cache_path, external.dest_path)
+        shutil.copytree(cache_path, dest_dir, ignore=ignore)
 
     def _fetch_git(self, external: External, dest_dir: Path) -> None:
         """Clone Git repository."""
@@ -268,8 +297,13 @@ class ExternalFetcher:
         }
         return quote(max(revisions, key=revisions.get)) if revisions else None
 
-    def _fetch_svn(self, external: External, dest_dir: Path) -> None:
-        """Checkout SVN repository."""
+    def _fetch_svn(self, external: External, dest_dir: Path) -> str:
+        """
+        Checkout SVN repository.
+
+        A subdirectory without a .pkgmeta gets the one from the top of its trunk, tag
+        or branch. Returns where dest_dir is relative to it, or "" if that's the top.
+        """
         if external.commit:
             try:
                 int(external.commit)
@@ -294,13 +328,33 @@ class ExternalFetcher:
                 self._svn_checkout(
                     try_url, dest_dir, revision=external.commit, max_attempts=3
                 )
-                return
+                break
             except RuntimeError:
                 if i == len(urls) - 1:
                     raise
                 # Clean up partial checkout before trying next URL
                 if dest_dir.exists():
                     shutil.rmtree(dest_dir)
+
+        match = _SVN_MARKER.match(url)
+        subdir = (match["subdir"] or "").strip("/") if match else ""
+        pkgmeta_path = dest_dir / ".pkgmeta"
+        if not subdir or pkgmeta_path.exists():
+            return ""
+
+        top_url = url.rstrip("/").removesuffix(f"/{subdir}")
+        cmd = ["svn", "cat", "--non-interactive"]
+        if external.commit:
+            cmd.append(f"-r{external.commit}")
+        cmd.append(f"{top_url}/.pkgmeta")
+        try:
+            content = self._run_with_retry(cmd, f"svn cat {top_url}/.pkgmeta")
+        except RuntimeError as e:
+            if not _SVN_PATH_NOT_FOUND.search(str(e)):
+                raise
+        else:
+            pkgmeta_path.write_text(content, encoding="utf-8")
+        return unquote(subdir)
 
     def _svn_checkout(
         self, url: str, dest_dir: Path, max_attempts: int, revision: str | None = None

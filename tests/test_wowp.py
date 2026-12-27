@@ -14,7 +14,7 @@ from wowp.builder import AddonBuilder
 from wowp.cache import ExternalsCache
 from wowp.cli import main, parse_args
 from wowp.fetcher import ExternalFetcher, build_svn_url, split_trunk_url
-from wowp.ignore import IgnoreMatcher, build_ignore_matcher
+from wowp.ignore import IgnoreMatcher, build_ignore_matcher, packager_ignore
 from wowp.pkgmeta import (
     External,
     PkgMeta,
@@ -140,14 +140,42 @@ externals:
     )
     def test_external_path(self, tmp_path, value, expected):
         path = write_pkgmeta(
-            tmp_path, f"externals:\n  X: {{url: 'https://x.com/x', path: {value}}}\n"
+            tmp_path,
+            f"externals:\n  X: {{url: 'https://example.com/x', path: {value}}}\n",
         )
         assert parse_pkgmeta(path).externals[0].path == expected
+
+    @pytest.mark.parametrize(
+        ("external", "url", "folder"),
+        [
+            ("https://example.com/a.git/Lib", "https://example.com/a.git", "Lib"),
+            ("https://example.com/a.git/trunk", "https://example.com/a.git", "trunk"),
+            ("https://github.com/u/a/Lib/Core", "https://github.com/u/a", "Lib/Core"),
+            (
+                "{url: 'https://example.com/a.git/Lib', path: Core}",
+                "https://example.com/a.git",
+                "Lib/Core",
+            ),
+            (
+                "https://repos.curseforge.com/wow/a/Lib",
+                "https://repos.curseforge.com/wow/a",
+                "Lib",
+            ),
+            ("https://github.com/u/a.git", "https://github.com/u/a.git", None),
+            ("https://github.com/u/a/", "https://github.com/u/a/", None),
+            ("https://gitlab.com/u/group/a", "https://gitlab.com/u/group/a", None),
+        ],
+    )
+    def test_git_url_with_folder(self, tmp_path, external, url, folder):
+        path = write_pkgmeta(tmp_path, f"externals:\n  Libs/X: {external}\n")
+        ext = parse_pkgmeta(path).externals[0]
+        assert (ext.vcs_type, ext.url, ext.path) == (VcsType.GIT, url, folder)
 
     @pytest.mark.parametrize("value", ["../other", "/etc", "a/../../b"])
     def test_external_path_outside_repo_rejected(self, tmp_path, value):
         path = write_pkgmeta(
-            tmp_path, f"externals:\n  X: {{url: 'https://x.com/x', path: {value}}}\n"
+            tmp_path,
+            f"externals:\n  X: {{url: 'https://example.com/x', path: {value}}}\n",
         )
         with pytest.raises(ValueError, match="inside the repository"):
             parse_pkgmeta(path)
@@ -158,7 +186,7 @@ externals:
             """
 externals:
   Libs/LibStub:
-    url: https://repos.com/lib
+    url: https://example.com/lib
     tag: 1.0
     branch: develop
 """,
@@ -304,45 +332,45 @@ class TestSvnUrlBuilding:
 
     def test_trunk_to_tag(self):
         assert (
-            build_svn_url("https://repos.com/lib/trunk", tag="1.0")
-            == "https://repos.com/lib/tags/1.0"
+            build_svn_url("https://example.com/lib/trunk", tag="1.0")
+            == "https://example.com/lib/tags/1.0"
         )
 
     def test_trunk_to_branch(self):
         assert (
-            build_svn_url("https://repos.com/lib/trunk", branch="dev")
-            == "https://repos.com/lib/branches/dev"
+            build_svn_url("https://example.com/lib/trunk", branch="dev")
+            == "https://example.com/lib/branches/dev"
         )
 
     def test_preserves_subdirectory(self):
         assert (
-            build_svn_url("https://repos.com/lib/trunk/Sub", tag="1.0")
-            == "https://repos.com/lib/tags/1.0/Sub"
+            build_svn_url("https://example.com/lib/trunk/Sub", tag="1.0")
+            == "https://example.com/lib/tags/1.0/Sub"
         )
 
     def test_replaces_existing_tag(self):
         assert (
-            build_svn_url("https://repos.com/lib/tags/old", tag="new")
-            == "https://repos.com/lib/tags/new"
+            build_svn_url("https://example.com/lib/tags/old", tag="new")
+            == "https://example.com/lib/tags/new"
         )
 
     def test_no_marker_appends(self):
         assert (
-            build_svn_url("https://repos.com/lib", tag="1.0")
-            == "https://repos.com/lib/tags/1.0"
+            build_svn_url("https://example.com/lib", tag="1.0")
+            == "https://example.com/lib/tags/1.0"
         )
 
     def test_unchanged_without_tag_or_branch(self):
-        url = "https://repos.com/lib/tags/1.0"
+        url = "https://example.com/lib/tags/1.0"
         assert build_svn_url(url) == url
 
     def test_split_trunk_url(self):
-        base = "https://repos.com/lib/trunk"
+        base = "https://example.com/lib/trunk"
         assert split_trunk_url(base) == (base, "")
         assert split_trunk_url(f"{base}/") == (base, "")
         assert split_trunk_url(f"{base}/Lib/Core") == (base, "Lib/Core")
-        assert split_trunk_url("https://repos.com/lib/tags/1.0/Sub") is None
-        assert split_trunk_url("https://repos.com/trunks/lib") is None
+        assert split_trunk_url("https://example.com/lib/tags/1.0/Sub") is None
+        assert split_trunk_url("https://example.com/trunks/lib") is None
 
     def test_checkout_command_and_trunk_fallback(self, fetcher, tmp_path, monkeypatch):
         """URLs without a marker try /trunk first, then the URL as given."""
@@ -354,7 +382,7 @@ class TestSvnUrlBuilding:
                 raise RuntimeError("no trunk")
 
         monkeypatch.setattr(fetcher, "_run_with_retry", fake_run)
-        url, dest = "https://repos.com/lib", tmp_path / "out"
+        url, dest = "https://example.com/lib", tmp_path / "out"
         fetcher._fetch_svn(External("Libs/X", url, VcsType.SVN, commit="42"), dest)
 
         prefix = ["svn", "checkout", "-q", "--non-interactive", "-r42"]
@@ -366,7 +394,7 @@ class TestSvnUrlBuilding:
     def test_svn_non_numeric_revision_rejected(self, fetcher, tmp_path):
         ext = External(
             dest_path="Libs/LibStub",
-            url="https://repos.com/lib/trunk",
+            url="https://example.com/lib/trunk",
             vcs_type=VcsType.SVN,
             commit="not-a-number",
         )
@@ -374,7 +402,7 @@ class TestSvnUrlBuilding:
             fetcher._fetch_svn(ext, tmp_path / "out")
 
     def test_groups_unpinned_trunk_externals(self, fetcher):
-        base = "https://repos.com/lib/trunk"
+        base = "https://example.com/lib/trunk"
         a = External("Libs/A", f"{base}/A", VcsType.SVN)
         b = External("Libs/B", f"{base}/B", VcsType.SVN)
         pinned = External("Libs/C", f"{base}/C", VcsType.SVN, commit="1234")
@@ -386,7 +414,7 @@ class TestSvnUrlBuilding:
 
     def test_group_missing_subdir_raises(self, tmp_path, monkeypatch):
         fetcher = ExternalFetcher(ExternalsCache(cache_dir=tmp_path / "cache"))
-        base = "https://repos.com/lib/trunk"
+        base = "https://example.com/lib/trunk"
         batch = [
             External("Libs/A", f"{base}/A", VcsType.SVN),
             External("Libs/Typo", f"{base}/Typo", VcsType.SVN),
@@ -523,6 +551,62 @@ class TestFetchGit:
         with pytest.raises(RuntimeError, match="'Typo' not found"):
             fetch(url, VcsType.GIT, path="Typo")
 
+    @pytest.fixture
+    def ignore_repo(self, repo):
+        files = ["Lib/a.lua", "Lib/tests/t.lua", "Lib/.luacheckrc", "tests/t.lua"]
+        make_addon(repo, dict.fromkeys([*files, "Lib/b.txt"], "x"))
+        make_addon(
+            repo,
+            {".pkgmeta": "ignore: [tests, Lib/tests, '*.txt']\nexternals: {X: x.zip}"},
+        )
+        self.commit(repo, "README.md", 1)
+        return f"file://{repo}"
+
+    def test_external_pkgmeta_ignore_list(self, ignore_repo, fetch):
+        assert fetch(ignore_repo, VcsType.GIT) == {"Lib/a.lua", "README.md"}
+        # Only patterns that name the folder apply within it
+        assert fetch(ignore_repo, VcsType.GIT, path="Lib") == {"a.lua", "b.txt"}
+
+    def test_unreadable_external_pkgmeta_only_warns(self, repo, fetch, capsys):
+        make_addon(repo, {".pkgmeta": "ignore:\n\t- tests\n"})
+        self.commit(repo, "a.lua", 1)
+        assert fetch(f"file://{repo}", VcsType.GIT) == {"a.lua"}
+        assert "Libs/X's .pkgmeta" in capsys.readouterr().err
+
+    def test_addon_ignore_list_covers_externals(
+        self, tmp_path, repo, monkeypatch, capsys
+    ):
+        cache = ExternalsCache(cache_dir=tmp_path / "cache")
+        monkeypatch.setattr("wowp.builder.ExternalsCache", lambda: cache)
+        make_addon(repo, dict.fromkeys(["a.lua", "Core.lua", "docs/x.md"], "x"))
+        self.commit(repo, "tests/t.lua", 1)
+
+        def build(name, ignore):
+            source = make_addon(
+                tmp_path / "MyAddon",
+                {
+                    "MyAddon.toc": "x",
+                    "Core.lua": "x",
+                    ".gitignore": "Libs/",
+                    ".pkgmeta": f"ignore: {ignore}\n"
+                    f"externals:\n  Libs/X: 'file://{repo}'\n",
+                },
+            )
+            [addon] = AddonBuilder(source, tmp_path / name).build()
+            return {
+                p.relative_to(addon).as_posix() for p in addon.rglob("*") if p.is_file()
+            }
+
+        # Core.lua means only the addon's own
+        assert build("one", "[Core.lua, Libs/X/tests, '*.md']") == {
+            "MyAddon.toc",
+            "Libs/X/a.lua",
+            "Libs/X/Core.lua",
+        }
+        # Editing the list applies to externals that are already cached
+        shutil.rmtree(repo)
+        assert "Libs/X/tests/t.lua" in build("two", "[]")
+
 
 @pytest.mark.skipif(not shutil.which("svnadmin"), reason="needs svn")
 class TestFetchSvn:
@@ -555,6 +639,23 @@ class TestFetchSvn:
             run("svn", "mkdir", "-qm", "x", f"{url}/tags")
         assert fetch(f"{url}/trunk", VcsType.SVN, tag="latest") == {"Lib/a.lua"}
 
+    def test_subdirectory_uses_top_level_pkgmeta(self, tmp_path, url, fetch):
+        (tmp_path / "file").write_text("ignore: [Lib/tests]")
+        run(
+            "svn", "import", "-qm", "x", str(tmp_path / "file"), f"{url}/trunk/.pkgmeta"
+        )
+        run("svn", "mkdir", "-qm", "x", f"{url}/trunk/Lib/tests")
+        self.add(tmp_path, f"{url}/trunk/Lib/tests/t.lua")
+        assert fetch(f"{url}/trunk/Lib", VcsType.SVN) == {"a.lua"}
+        assert fetch(f"{url}/trunk/Lib/", VcsType.SVN, commit="5") == {"a.lua"}
+
+        fetcher = ExternalFetcher(ExternalsCache(cache_dir=tmp_path / "cache2"))
+        batch = [
+            External(name, f"{url}/trunk/Lib", VcsType.SVN) for name in ("One", "Two")
+        ]
+        fetcher.fetch_batch(batch, tmp_path / "shared")
+        assert [p.name for p in (tmp_path / "shared/Two").iterdir()] == ["a.lua"]
+
     def test_path_in_shared_checkout(self, tmp_path, url):
         fetcher = ExternalFetcher(ExternalsCache(cache_dir=tmp_path / "cache"))
         batch = [
@@ -574,15 +675,15 @@ class TestFetchSvn:
 class TestCacheKeys:
     def test_different_tags_different_keys(self):
         cache = ExternalsCache()
-        ext1 = External("Libs/X", "https://repos.com/lib", VcsType.GIT, tag="1.0")
-        ext2 = External("Libs/X", "https://repos.com/lib", VcsType.GIT, tag="2.0")
+        ext1 = External("Libs/X", "https://example.com/lib", VcsType.GIT, tag="1.0")
+        ext2 = External("Libs/X", "https://example.com/lib", VcsType.GIT, tag="2.0")
         assert cache.get_cache_key(ext1) != cache.get_cache_key(ext2)
 
     def test_tag_vs_branch_different_keys(self):
         cache = ExternalsCache()
-        ext_tag = External("Libs/X", "https://repos.com/lib", VcsType.GIT, tag="v1")
+        ext_tag = External("Libs/X", "https://example.com/lib", VcsType.GIT, tag="v1")
         ext_branch = External(
-            "Libs/X", "https://repos.com/lib", VcsType.GIT, branch="v1"
+            "Libs/X", "https://example.com/lib", VcsType.GIT, branch="v1"
         )
         assert cache.get_cache_key(ext_tag) != cache.get_cache_key(ext_branch)
 
@@ -590,7 +691,7 @@ class TestCacheKeys:
         cache = ExternalsCache()
         keys = {
             cache.get_cache_key(
-                External("Libs/X", "https://repos.com/lib", VcsType.GIT, path=path)
+                External("Libs/X", "https://example.com/lib", VcsType.GIT, path=path)
             )
             for path in (None, "a/b", "a-b")
         }
@@ -598,7 +699,7 @@ class TestCacheKeys:
 
     def test_no_version_specifier_has_no_suffix(self):
         cache = ExternalsCache()
-        ext = External("Libs/X", "https://repos.com/lib/trunk", VcsType.SVN)
+        ext = External("Libs/X", "https://example.com/lib/trunk", VcsType.SVN)
         key = cache.get_cache_key(ext)
         assert "_tag-" not in key
         assert "_branch-" not in key
@@ -611,7 +712,7 @@ class TestCacheKeys:
 class TestCacheLifecycle:
     def test_put_and_get(self, tmp_path):
         cache = ExternalsCache(cache_dir=tmp_path / "cache")
-        ext = External("Libs/X", "https://repos.com/lib", VcsType.GIT, tag="1.0")
+        ext = External("Libs/X", "https://example.com/lib", VcsType.GIT, tag="1.0")
 
         # Create source content
         src = tmp_path / "src"
@@ -625,7 +726,7 @@ class TestCacheLifecycle:
 
     def test_tagged_external_never_stale(self, tmp_path):
         cache = ExternalsCache(cache_dir=tmp_path / "cache")
-        ext = External("Libs/X", "https://repos.com/lib", VcsType.GIT, tag="1.0")
+        ext = External("Libs/X", "https://example.com/lib", VcsType.GIT, tag="1.0")
 
         src = tmp_path / "src"
         src.mkdir()
@@ -643,7 +744,7 @@ class TestCacheLifecycle:
     @pytest.mark.parametrize("tag", [None, "latest"])
     def test_unpinned_external_goes_stale(self, tmp_path, tag):
         cache = ExternalsCache(cache_dir=tmp_path / "cache")
-        ext = External("Libs/X", "https://repos.com/lib/trunk", VcsType.SVN, tag=tag)
+        ext = External("Libs/X", "https://example.com/lib/trunk", VcsType.SVN, tag=tag)
 
         src = tmp_path / "src"
         src.mkdir()
@@ -658,9 +759,19 @@ class TestCacheLifecycle:
 
         assert cache.is_stale(ext)
 
+    def test_entry_in_old_format_is_replaced(self, tmp_path):
+        cache = ExternalsCache(cache_dir=tmp_path / "cache")
+        ext = External("Libs/X", "https://example.com/lib", VcsType.GIT, tag="1.0")
+        cache.put(ext, make_addon(tmp_path / "src", {"file.lua": "x"}))
+        assert cache.get(ext)
+        meta = json.loads(cache.get_meta_path(ext).read_text())
+        del meta["format"]
+        cache.get_meta_path(ext).write_text(json.dumps(meta))
+        assert cache.get(ext) is None
+
     def test_clear_all(self, tmp_path):
         cache = ExternalsCache(cache_dir=tmp_path / "cache")
-        ext = External("Libs/X", "https://repos.com/lib", VcsType.GIT, tag="1.0")
+        ext = External("Libs/X", "https://example.com/lib", VcsType.GIT, tag="1.0")
 
         src = tmp_path / "src"
         src.mkdir()
@@ -789,6 +900,26 @@ class TestIgnoreMatcher:
         matcher = build_ignore_matcher(tmp_path, PkgMeta())
         kept = {f for f in files if not matcher.is_ignored(tmp_path / f)}
         assert kept == set(listed) - {".gitignore"}
+
+
+class TestPackagerIgnore:
+    @pytest.mark.parametrize(
+        ("patterns", "ignored"),
+        [
+            (["tests"], set()),
+            (["Libs/X/tests"], {"tests"}),
+            (["Libs/X/tests/"], {"tests"}),
+            (["Libs/X/tests/*"], {"tests"}),
+            (["*/tests"], {"tests"}),
+            (["*.txt"], {"a.txt"}),
+            (["*.txt", "!Libs/X/a.txt"], set()),
+            (["Libs"], {"tests", "a.txt", "a.lua"}),
+        ],
+    )
+    def test_patterns(self, tmp_path, patterns, ignored):
+        ignore = packager_ignore(patterns, tmp_path, "Libs/X")
+        names = ["tests", "a.txt", "a.lua", ".github"]
+        assert ignore(str(tmp_path), names) == ignored | {".github"}
 
 
 # --- Watch Mode ---

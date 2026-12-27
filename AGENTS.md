@@ -71,6 +71,7 @@ ruff format
 - `External` dataclass represents a single external dependency (Git/SVN)
 - Supports both simple URL format and expanded format with tags/branches/commits
 - `_detect_vcs_type()` auto-detects Git vs SVN from URL patterns; other types (`zip`, `hg`) are rejected
+- A folder after the repository in a Git URL (`x.git/Folder`) is moved to `path`
 - `path` selects a folder of the external; `tag: latest` means the newest tag, or the unpinned version if there are none (as in the BigWigs packager)
 
 **ExternalsCache**
@@ -93,6 +94,12 @@ ruff format
 - Always ignores hidden files (starting with `.`)
 - `build_ignore_matcher()` combines `.gitignore` patterns with the `.pkgmeta` ignore list
 - Files inside an ignored directory are ignored (as in git); the build walk prunes ignored directories
+
+**Ignore rules for externals**
+- `packager_ignore()` follows the BigWigs packager instead of gitignore: patterns are anchored to the package root and `*` includes slashes
+- An external's own `.pkgmeta` ignore list and hidden files are left out when caching it; the addon's ignore list is applied when copying from the cache, so editing it needs no refetch
+- The addon's `.gitignore` is not applied to externals, since it often lists `Libs/`
+- Increase `CACHE_FORMAT` when changing what is cached
 
 **AddonBuilder**
 - Main build orchestrator using temporary staging directory

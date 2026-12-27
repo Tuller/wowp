@@ -94,9 +94,12 @@ If you have one, move your changes to `config.toml` and delete it.
 - `package-as` - Package name. Defaults to the name of your `.toc` file, without game suffixes
   such as `_Mainline`
 - `externals` - Git/SVN dependencies (simple and expanded format, with `tag`, `branch`, `commit`,
-  `type` and `path`). `tag: latest` uses the newest tag. Zip and Mercurial externals are not supported
+  `type` and `path`). `tag: latest` uses the newest tag. A Git URL can end with a folder, as in
+  `https://github.com/user/repo.git/Folder`. Zip and Mercurial externals are not supported
 - `move-folders` - Directory restructuring for multi-addon packages
-- `ignore` - File patterns to exclude
+- `ignore` - File patterns to exclude. For your own files these work as in `.gitignore`. For files from
+  externals they work as in the BigWigs packager: a pattern starts at the top of the package, as in
+  `Libs/LibStub/tests`. An external's own `.pkgmeta` ignore list is followed too
 - `@project-version@` keyword replacement in TOC files
 
 ## Caching

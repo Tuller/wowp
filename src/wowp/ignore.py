@@ -1,6 +1,8 @@
-"""Gitignore-style file filtering."""
+"""File filtering: gitignore-style for source files, packager-style for externals."""
 
 import re
+from collections.abc import Callable
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import NamedTuple
 
@@ -138,3 +140,38 @@ def build_ignore_matcher(source_dir: Path, pkgmeta: PkgMeta) -> IgnoreMatcher:
     if gitignore_path.exists():
         patterns = gitignore_path.read_text(encoding="utf-8").splitlines()
     return IgnoreMatcher(patterns + pkgmeta.ignore, source_dir)
+
+
+def _matches_packager_patterns(path_str: str, patterns: list[str]) -> bool:
+    ignored = False
+    for pattern in patterns:
+        is_negation = pattern.startswith("!")
+        glob = pattern.removeprefix("!").strip("/").removesuffix("/*")
+        if fnmatchcase(path_str, glob) or fnmatchcase(path_str, f"{glob}/*"):
+            ignored = not is_negation
+    return ignored
+
+
+def packager_ignore(
+    patterns: list[str], root: Path, prefix: str = ""
+) -> Callable[[str, list[str]], set[str]]:
+    """
+    Return a shutil.copytree ignore function for copying an external from root.
+
+    Patterns match as in the BigWigs packager, where they start at the top of the
+    package and * includes slashes. So unlike in IgnoreMatcher, "tests" leaves
+    Libs/Lib/tests alone, which the library may need. Hidden files are ignored.
+
+    prefix is where root is, relative to what the patterns are for.
+    """
+
+    def ignore(dir_path: str, names: list[str]) -> set[str]:
+        base = prefix / Path(dir_path).relative_to(root)
+        return {
+            name
+            for name in names
+            if name.startswith(".")
+            or _matches_packager_patterns((base / name).as_posix(), patterns)
+        }
+
+    return ignore
